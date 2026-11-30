@@ -1766,7 +1766,39 @@ def formatear_analisis(a: dict) -> str:
     import distribuidores
     import kyo
 
-    L: list[str] = [
+    # --- Fase 12: la cabecera de diamante ---
+    #
+    # Va PRIMERA y SOLO si el analisis la trae. La condicion mira las dos
+    # claves por si un registro guardado antes de la Fase 12 no traia la
+    # referencia corta: la ausencia de un dato no puede cambiar el aspecto
+    # de una ficha que ya funciona.
+    #
+    # Sin `is_diamond`, el saludo kawaii es la primera linea exactamente
+    # igual que siempre, que es lo que miden test_formato y test_fase3.
+    L: list[str] = []
+    _diam = a.get("diamante")
+    if not isinstance(_diam, dict):
+        _diam = {}
+    if a.get("is_diamond") or _diam.get("is_diamond"):
+        L += [
+            "💎✨ <b>¡LICITACIÓN DIAMANTE DETECTADA!</b> ✨💎",
+            _SEPARADOR,
+            "",
+        ]
+        _razones = [str(x) for x in (_diam.get("razones") or [])
+                    if str(x).strip()]
+        if _razones:
+            L.append("💎 <b>Por qué es diamante:</b>")
+            L.extend(f" · {_esc(str(x)[:110])}" for x in _razones[:4])
+            L.append("")
+        _bonos = [str(x) for x in (_diam.get("bonos") or [])
+                  if str(x).strip()]
+        if _bonos:
+            L.append(f"<i>Bonus: {_esc(' · '.join(_bonos[:3]))}</i>")
+            L.append("")
+        L += [_SEPARADOR, ""]
+
+    L += [
         "✨ <b>¡Amo, oportunidad nueva y bien armada!</b> (≧◡≦)",
         _SEPARADOR,
         "",

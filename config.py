@@ -314,6 +314,28 @@ IA_FALLOS_CONSECUTIVOS_MAX = _int("IA_FALLOS_CONSECUTIVOS_MAX", 3)
 # del dia, que es exactamente el reintento a ciegas que esto viene a cortar.
 IA_PAUSA_MINUTOS = _int("IA_PAUSA_MINUTOS", 240)
 
+# --- Diamantes: la licitacion que SI merece la pena ---
+#
+# El diamante es una CAPA aparte del scoring: no toca friction_engine, no
+# corrige un verdict, no sube ni baja un score. Si la IA de friction ya
+# rechaza un aviso, ese aviso no llega a la alerta, y por mucho diamante
+# que sea ahi no se ve; el diamante solo puede anadir una cabecera encima
+# de una ficha que ya iba a salir.
+#
+# El nucleo duro es CONJUNTO: COTS + precio agil + categoria comercial +
+# estos dos umbrales. Los otros senales (empaque comercial, CONUS) puntuan
+# pero su ausencia no descarta, porque la mayoria de los avisos de SAM no
+# escribe "CONUS" ni "commercial packaging" en una compra que si lo es.
+DIAMANTE_PRESUPUESTO_MIN = _int("DIAMANTE_PRESUPUESTO_MIN", 25000)
+# La ganancia no viene en el aviso: se deriva de presupuesto x margen
+# neto. Si falta alguno de los dos, NO se puede afirmar el requisito, y lo
+# que no se puede afirmar no se afirma: sin cifras no hay diamante.
+DIAMANTE_GANANCIA_MIN = _int("DIAMANTE_GANANCIA_MIN", 8000)
+# Primeros caracteres UTILES del texto de los PDFs adjuntos que se guardan
+# en pliego_data antes de evaluar. Se aplica DESPUES de normalizar(), de
+# modo que 15.000 son 15.000 caracteres con contenido y no huecos.
+DIAMANTE_EXCERPT_CHARS = _int("DIAMANTE_EXCERPT_CHARS", 15000)
+
 GEMINI_TEMPERATURE = _float("GEMINI_TEMPERATURE", 0.2)
 GEMINI_THINKING_BUDGET = _int("GEMINI_THINKING_BUDGET", 0)
 # Espera ante un 503 antes de cambiar de modelo. Lasweapon documented

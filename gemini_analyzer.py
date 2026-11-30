@@ -987,6 +987,62 @@ def _diagnostico(opp: dict, descripcion: str, corpus: str, *,
         return {}
 
 
+def _diamante(opp: dict, descripcion: str, valor=None,
+              margen_neto=None) -> dict:
+    """
+    La capa de OPORTUNIDAD (Fase 12), paralela a la de RIESGO.
+
+    `_diagnostico` responde "que tan peligroso es atravesar este pliego";
+    esta responde "que tan rentable y simple es venderlo". Son dos
+    preguntas, y por eso el resultado se guarda AL MISMO NIVEL en el
+    analisis y no dentro de `diagnostico`: meterlo ahi seria decir que el
+    diamante es un subtipo del juicio de friccion, y ademas obligaria a
+    tocar el dataclass congelado de friction_engine, que es justo lo que
+    no se puede tocar sin romper la suite.
+
+    El paquete de texto se monta AQUI y se desecha al salir: 15.000
+    caracteres de PDF no van a guardarlos en el analisis ni en SQLite,
+    que es donde estarian en cuatro copias por barrido. Lo que viaja es
+    el veredicto, no la prueba.
+
+    Las dos cifras no las trae el aviso y no se inventan: el presupuesto
+    ya salio del analisis (`valor`) y la ganancia es valor x margen. Si
+    falta cualquiera de los dos, diamond_engine falla cerrado y devuelve
+    no diamante, que es lo que toca.
+
+    NUNCA lanza: si algo falla, el aviso sale sin diamante, igual que sale
+    a veces sin diagnostico.
+    """
+    try:
+        import pliego
+        import diamond_engine
+
+        nid = str((opp or {}).get("noticeId") or "")
+        datos = pliego.pliego_data(nid, opp, descripcion)
+
+        try:
+            monto = None if valor is None else float(valor)
+        except (TypeError, ValueError):
+            monto = None
+        try:
+            neto = None if margen_neto is None else float(margen_neto)
+        except (TypeError, ValueError):
+            neto = None
+        if monto is not None and monto > 0:
+            datos["presupuesto_usd"] = monto
+        if neto is not None and monto is not None and monto > 0:
+            datos["margen_neto"] = neto
+            datos["ganancia_neta_usd"] = monto * neto / 100.0
+
+        return diamond_engine.evaluate_diamond(opp or {}, datos)
+    except Exception as e:
+        log.warning("analisis: el motor de diamantes no pudo evaluar (%s); "
+                    "el aviso sale sin diamante", e)
+        return {"is_diamond": False, "motivo": "no se pudo evaluar",
+                "exclusiones": [], "razones": [], "bonos": [],
+                "descartado_en": ""}
+
+
 def analizar(
     opp: dict,
     descripcion: str,
@@ -1224,6 +1280,11 @@ def analizar(
                                monto=valor,
                                margen_neto=margen_neto,
                                precios=precios)
+    # Fase 12: la capa de oportunidad, calculada aparte y con su propio
+    # paquete de texto. `diagnostico` de arriba queda IDENTICO: si este
+    # bloque revienta, el aviso sale con diagnostico y sin diamante.
+    diamante = _diamante(opp, descripcion, valor=valor,
+                         margen_neto=margen_neto)
 
     return {
         "notice_id": opp.get("noticeId"),
@@ -1294,6 +1355,20 @@ def analizar(
         # (verdict, score, days_to_deadline, matched_rules, key_findings,
         # viability_summary) y, con ella, el gate del RFQ.
         "diagnostico": diagnostico,
+        # --- Fase 12: el diamante ---
+        #
+        # A MISMO NIVEL que `diagnostico`, no dentro, y la razon es de
+        # diseno y no de comodidad: una es "que tan peligroso es
+        # atravesar este pliego" y la otra "que tan rentable y simple es
+        # venderlo". Meter una dentro de otra mezclaria dos capas y
+        # obligaria a tocar el dataclass congelado de friction_engine.
+        #
+        # `is_diamond` es la referencia corta que lee el pinta-mensajes y
+        # `diamante` el detalle (motivo, razones, bonos, exclusiones);
+        # ambas se escriben UNA vez aqui, al construir, para que no haya
+        # dos estados que divergir.
+        "is_diamond": bool(diamante.get("is_diamond")),
+        "diamante": diamante,
         # Los dos campos de estrategia se SOBRESCRIBEN con la frase calculada
         # en Python. No es que se ignoren lo que dice el modelo: es que lo que
         # dice no puede ser correcto, porque sus cifras se corrigen mas arriba

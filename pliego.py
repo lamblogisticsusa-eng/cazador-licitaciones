@@ -16,11 +16,14 @@ Este modulo tiene dos mitades y estan separadas a proposito:
         texto_pegado. Todo es texto -> texto y se prueba con datos
         puestos a mano, sin mock de nada.
 
-    INGESTA (texto_largo)
+    INGESTA (texto_largo, pdf_data, pliego_data)
         baja la descripcion COMPLETA de SAM.gov y la cachea en SQLite
         por noticeId + fecha de actualizacion, para no pagar dos veces
-        la misma peticion al tope diario. Los imports de sam_api y de
-        store son perezosos DENTRO de la funcion: el modulo entero sigue
+        la misma peticion al tope diario. `pliego_data` junta esa
+        descripcion con el pliego y con los PDFs adjuntos en un paquete
+        que lleva `pdf_excerpt` y `full_text_head`, que es lo que se
+        evalua. Los imports de sam_api, de pdf_fetcher y de store son
+        perezosos DENTRO de la funcion: el modulo entero sigue
         pudiendose importar sin red, que es lo que necesitan los tests y
         lo que permite que sam_api importe de aqui la limpieza sin crear
     un ciclo.
@@ -328,3 +331,172 @@ def texto_largo(notice_id, opp: dict | None = None) -> str:
     except Exception:
         pass
     return texto
+
+
+# ---------------------------------------------------------------------------
+# INGESTA: el paquete de texto con el que se JUZGA, no con el que se resume.
+#
+# Porque existe: una decision sobre una licitacion no se puede tomar con los
+# 3.000 caracteres que trae la descripcion de SAM. Las clausulas que descartan
+# un diamante -MIL-STD-2073, Technical Data Package, SUBSAFE, First Article-
+# estan casi siempre DENTRO de un PDF adjunto, muy por debajo de lo que se ve
+# en la ficha. Se juzgaba con el resumen y se fallaba con el pliego, que es
+# exactamente el defecto del que nacio la Fase 9; aqui se le pone nombre y
+# campo al hueco que quedaba.
+#
+# Tres reglas, y las tres las impone la suite:
+#
+#   1. NUNCA lanza. Sin PDF, sin clave, con PDF_EN_ANALISIS apagado o con el
+#      fetcher caido se devuelven las mismas claves con pdf_ok=False y el
+#      motivo en pdf_motivo. Un extra no puede tumbar un analisis que saldria
+#      bien solo con la descripcion oficial.
+#   2. NUNCA inventa. Si no hay texto no hay extracto, y el que necesite una
+#      cifra para decidir no la recibe: prefiere no poder afirmar a afirmar
+#      de memoria.
+#   3. El corte va DESPUES de normalizar(). 15.000 caracteres de la fuente
+#      cruda son en la practica 15.000 huecos; limpiando primero, los 15.000
+#      son 15.000 caracteres con contenido.
+#
+# Igual que texto_largo, los imports de red van DENTRO de la funcion, para
+# que el modulo entero siga pudiendose importar sin red, que es lo que
+# necesitan los tests de limpieza.
+# ---------------------------------------------------------------------------
+def _sin_pdf(motivo: str, tope: int, corpus: str = "") -> dict:
+    """La forma exacta de un paquete de PDF ausente. Misma claves siempre."""
+    return {
+        "pdf_corpus": corpus,
+        "pdf_excerpt": "",
+        "pdf_ok": False,
+        "pdf_motivo": motivo,
+        "pdf_chars": 0,
+        "pdf_tope": tope,
+    }
+
+
+def _corpus_pdf_seguro(opp) -> tuple[str, str]:
+    """
+    (texto crudo de los PDFs, motivo). Nunca lanza.
+
+    El motivo distingue lo que un operador necesita saber aparte: que no
+    haya PDF y que no haya clave de SAM son dos problemas distintos y se
+    arreglan en dos sitios distintos.
+    """
+    if not getattr(config, "PDF_EN_ANALISIS", True):
+        return "", "apagado"
+    if not str(getattr(config, "SAM_API_KEY", "") or "").strip():
+        return "", "sin_clave"
+    try:
+        import pdf_fetcher
+        crudo = pdf_fetcher.corpus_para_analisis(opp or {})
+    except Exception as e:
+        log.warning("pliego: no se pudo leer el PDF adjunto (%s); se sigue "
+                    "sin extracto", e)
+        return "", "error:%s" % type(e).__name__
+    crudo = str(crudo or "")
+    if not crudo.strip():
+        # Sin enlaces, sin texto extraible (PDF escaneado, todo imagen) o
+        # fallo reciente ya cacheado. Para quien consume esto da igual: no
+        # hay texto con el que juzgar.
+        return "", "sin_pdf"
+    return crudo, ""
+
+
+def pdf_data(opp, tope: int | None = None) -> dict:
+    """
+    El texto de los PDFs adjuntos, limpio y cortado, con su parte trasera.
+
+    `pdf_corpus` es lo que trajo el fetcher, normalizado y hasta el tope
+    MAX_CORPUS del propio fetcher. `pdf_excerpt` son los primeros `tope`
+    caracteres UTILES de ese texto: es el campo que hay que leer para buscar
+    una clausula que este dentro del PDF pero NO en el resumen del aviso.
+
+    `tope` por defecto es config.DIAMANTE_EXCERPT_CHARS.
+    """
+    if tope is None:
+        tope = int(getattr(config, "DIAMANTE_EXCERPT_CHARS", 15000) or 15000)
+    tope = max(0, int(tope))
+
+    crudo, motivo = _corpus_pdf_seguro(opp)
+    if motivo:
+        return _sin_pdf(motivo, tope)
+
+    limpio = normalizar(crudo)
+    if not limpio:
+        return _sin_pdf("sin_pdf", tope)
+
+    excerpt = limpio[:tope]
+    return {
+        "pdf_corpus": limpio,
+        "pdf_excerpt": excerpt,
+        "pdf_ok": True,
+        "pdf_motivo": "",
+        "pdf_chars": len(excerpt),
+        "pdf_tope": tope,
+    }
+
+
+def pliego_data(notice_id, opp=None, descripcion: str = "",
+                tope: int | None = None) -> dict:
+    """
+    El paquete de texto COMPLETO, ya limpio, listo para evaluar.
+
+    Devuelve siempre las mismas claves, vaya lo que vaya:
+
+        notice_id       el aviso
+        descripcion      la descripcion oficial de SAM, normalizada
+        pliego_largo     la bajada de texto_largo ("" si esta apagada)
+        pdf_corpus       el texto de los PDFs, si lo hubo
+        pdf_excerpt      los primeros N caracteres utiles SOLO del PDF
+        full_text_head   los primeros N caracteres utiles de TODO, que es
+                         lo que se evalua: descripcion + pliego + PDF
+        pdf_ok           hubo PDF y se pudo leer
+        pdf_motivo       "" | apagado | sin_clave | sin_pdf | error:<Tipo>
+
+    `full_text_head` es distinto de `pdf_excerpt` y la diferencia importa:
+    si la descripcion y el pliego ya consumen casi todo el tope, lo que
+    queda del PDF no cabe en `full_text_head`, y una clausula MIL-STD-2073
+    que este alla abajo solo se encuentra en `pdf_excerpt`. Por eso quien
+    juzga mira los dos.
+
+    NUNCA lanza. Cada una de las tres fuentes se pide con su propio
+    try/except: si el pliego largo falla, los PDFs siguen entrando, y si
+    los PDFs fallan, el pliego sigue ahi.
+    """
+    nid = str(notice_id or "").strip()
+    if tope is None:
+        tope = int(getattr(config, "DIAMANTE_EXCERPT_CHARS", 15000) or 15000)
+    tope = max(0, int(tope))
+
+    desc = ""
+    try:
+        desc = normalizar(descripcion or "")
+    except Exception as e:
+        log.warning("pliego: la descripcion no se pudo normalizar (%s)", e)
+        desc = str(descripcion or "")
+
+    largo = ""
+    if nid:
+        try:
+            largo = texto_largo(nid, opp)
+        except Exception as e:
+            log.warning("pliego: el pliego largo fallo para %s (%s); el "
+                        "paquete sigue con lo que ya se tiene", nid[:12], e)
+            largo = ""
+
+    pdf = pdf_data(opp, tope)
+
+    partes = [p for p in (desc, largo, pdf.get("pdf_corpus", "")) if p]
+    full_head = normalizar("\n\n".join(partes))[:tope] if partes else ""
+
+    return {
+        "notice_id": nid,
+        "descripcion": desc,
+        "pliego_largo": largo,
+        "pdf_corpus": pdf.get("pdf_corpus", ""),
+        "pdf_excerpt": pdf.get("pdf_excerpt", ""),
+        "full_text_head": full_head,
+        "pdf_ok": bool(pdf.get("pdf_ok")),
+        "pdf_motivo": str(pdf.get("pdf_motivo") or ""),
+        "pdf_chars": int(pdf.get("pdf_chars") or 0),
+        "pdf_tope": int(pdf.get("pdf_tope") or tope),
+    }
