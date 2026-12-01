@@ -1043,6 +1043,64 @@ def _diamante(opp: dict, descripcion: str, valor=None,
                 "descartado_en": ""}
 
 
+def _bloqueo_duro(opp: dict, descripcion: str, a: dict) -> str:
+    """
+    El bloqueo duro previo a la notificacion (Fase 13), o "" si pasa.
+
+    OJO CON EL NOMBRE: `_bloqueo` YA ESTABA USADO en este modulo, linea 39,
+    como `threading.Lock()` que serializa `_get_cliente`. Definir aqui una
+    funcion llamada `_bloqueo` la sombrea, `with _bloqueo:` del linea 112
+    recibe una funcion en vez del lock, y verificar_api() revienta con
+    TypeError. No es un nombre cualquiera: es el lock.
+
+    Se calcula AQUI y no en el escaner por una razon sencilla: este es el
+    unico sitio donde el texto ya esta en la mano. El escaner solo tiene
+    el analisis normalizado, que no trae la descripcion entera ni el
+    extracto del PDF, y sin esos dos no se barre una clausula que este 40
+    caracteres mas abajo del resumen.
+
+    Ademas el paquete ya lo pidio `_diamante` dos lineas mas arriba, asi
+    que esto es una lectura de cache, no una descarga nueva. Y el paquete
+    se desecha aqui igual que alla: 15.000 caracteres de texto no se
+    guardan en el analisis ni en SQLite, lo que viaja es el veredicto.
+
+    NUNCA lanza: si el pliego no se puede leer, el bloqueo sigue
+    funcionando con titulo y descripcion, que es la parte que no depende
+    de la red.
+    """
+    try:
+        import hard_reject
+    except Exception as e:
+        log.warning("analisis: no se pudo cargar el bloqueo duro (%s); "
+                    "el aviso sale sin evaluar", e)
+        return ""
+
+    # `a` es el analisis recien construido, pero esto es una puerta de
+    # salida: si llega algo que no es un dict, se evalua como vacio y
+    # hard_reject lo bloquea, que es lo que toca. Lo que NO puede pasar es
+    # que un AttributeError de aqui se convierta en un aviso sin evaluar
+    # por el camino contrario.
+    if not isinstance(a, dict):
+        a = {}
+    partes = [str(a.get("title") or ""), str(descripcion or "")]
+    try:
+        import pliego
+        nid = str((opp or {}).get("noticeId") or "")
+        datos = pliego.pliego_data(nid, opp, descripcion)
+        # Los DOS extractos, a proposito: full_text_head se come el tope
+        # con la descripcion y el pliego, y una clausula del PDF que este
+        # mas abajo solo cabe en pdf_excerpt. Mirar uno solo deja pasar
+        # exactamente el caso que la Fase 12 vino a arreglar.
+        partes.append(str(datos.get("full_text_head") or ""))
+        partes.append(str(datos.get("pdf_excerpt") or ""))
+    except Exception as e:
+        log.warning("analisis: no se pudo leer el texto del pliego para el "
+                    "bloqueo duro de %s (%s)",
+                    str((opp or {}).get("noticeId"))[:12], e)
+
+    return hard_reject.motivo_bloqueo(a, "\n".join(partes))
+
+
 def analizar(
     opp: dict,
     descripcion: str,
@@ -1286,7 +1344,7 @@ def analizar(
     diamante = _diamante(opp, descripcion, valor=valor,
                          margen_neto=margen_neto)
 
-    return {
+    a = {
         "notice_id": opp.get("noticeId"),
         "viable": bool(datos["viable"]),
         "motivo_descarte": _limpiar_ia(datos.get("motivo_descarte"))[:300],
@@ -1407,6 +1465,24 @@ def analizar(
         # que figura en SAM.gov en vez de hablar de "el adjunto".
         "anexos": _anexos(opp),
     }
+
+    # --- Fase 13: bloqueo duro previo a la notificacion ---
+    #
+    # Va AL MISMO NIVEL que `viable`, `diagnostico` y `diamante`, y por la
+    # misma razon: son capas distintas. `viable` es lo que dicto la IA,
+    # `hard_reject` es lo que decide la regla dura, y el escaner lee las
+    # dos para decidir si hay envio. Meterlo dentro de `diagnostico` seria
+    # decir que es un subtipo del juicio de friccion, y meterlo en
+    # `viable` borraria la diferencia entre "la IA dijo que no" y "esto no
+    # se puede ofertar", que es justamente la diferencia que interesa
+    # despues, cuando hay que explicar por que no llego ningun aviso.
+    #
+    # Se calcula DESPUES de construir `a` porque las reglas leen sus
+    # campos (psc, set_aside, dias, ganancia); y despues de `_diamante`
+    # porque asi el paquete de texto ya esta en cache y esto no descarga
+    # nada. Se guarda solo el motivo, nunca el texto.
+    a["hard_reject"] = _bloqueo_duro(opp, descripcion, a)
+    return a
 
 
 # Las tres categorias de facilidad de comercializacion. El orden va de la

@@ -398,6 +398,41 @@ def _bajar_descripciones(candidatos: list[dict]) -> dict[str, str]:
     return descripciones
 
 
+def _pasa_el_bloqueo(item) -> bool:
+    """
+    ¿Este par (puntos, analisis) puede salir?
+
+    Sin la clave `hard_reject` pasa, y no es una grieta sino
+    retrocompatibilidad: los registros guardados antes de la Fase 13 y los
+    analisis fabricados por los tests no la traen, y no poder evaluar un
+    dato que todavia no existe no puede ser motivo de silenciarlos.
+    Un item que no se puede leer no pasa.
+    """
+    try:
+        a = item[1]
+        motivo = str((a or {}).get("hard_reject") or "").strip()
+    except Exception:
+        return False
+    return not motivo
+
+
+def filtrar_notificables(viables: list) -> list:
+    """
+    Los avisos que SI pueden salir a Telegram (Fase 13).
+
+    `viables` es lo que dicto la IA. Esto devuelve los que ademas pasan el
+    bloqueo duro, en el MISMO orden, para que el recorte posterior a
+    MAX_NOTIFICACIONES siga eligiendo por margen neto entre los que
+    realmente se pueden notificar.
+
+    Por que el filtro va ANTES de recortar y no en el bucle de envio: si
+    va despues, un lote de bloqueados se come los cupos de notificacion y
+    avisos sanos se quedan sin mandar sin que el tope lo diga. Un aviso
+    bloqueado no ocupa plaza.
+    """
+    return [item for item in viables if _pasa_el_bloqueo(item)]
+
+
 def escanear(chat_id: str, dias: int | None = None, progreso=None) -> dict:
     """
     Corrige un barrido completo. Never lanza: devuelve un resumen con
@@ -423,6 +458,13 @@ def escanear(chat_id: str, dias: int | None = None, progreso=None) -> dict:
         "analizadas": 0,
         "viables": 0,
         "notificadas": 0,
+        # Fase 13: los que la IA dicto viables pero la regla dura no deja
+        # salir a Telegram. Se cuenta aparte de `viables` y de
+        # `notificadas` a proposito: los tres responden preguntas
+        # distintas (¿gusto?, ¿se puedo ofertar?, ¿salio el mensaje?) y
+        # mezclarlos deja un barrido sin notificaciones indistinguible de
+        # uno cuyo fallo fue el envio.
+        "hard_reject": 0,
         "errores": [],
         "detalle_puntajes": [],
         "descartes": [],
@@ -885,10 +927,33 @@ def escanear(chat_id: str, dias: int | None = None, progreso=None) -> dict:
             f"{a['title'][:52]}"
         )
     resumen["analisis"] = [a for _, a in viables]
-    top = viables[: config.MAX_NOTIFICACIONES]
-    if len(viables) > config.MAX_NOTIFICACIONES:
+
+    # ---- Fase 13: bloqueo duro previo a la notificacion ----
+    #
+    # Lo que la IA dicto viable no es lo que sale: sale lo que ademas pasa
+    # la regla dura. El filtro va AQUI, antes de recortar, y no dentro del
+    # bucle de envio, por dos razones que son la misma: un bloqueado no
+    # debe ocupar una de las MAX_NOTIFICACIONES plazas (si no, un lote de
+    # defensa se come el tope y avisos sanos se quedan sin mandar), y el
+    # motivo tiene que quedar en el log, que es donde se diagnostica por
+    # que un barrido no notifico nada.
+    #
+    # El bloqueado sigue contando en `viables` y sigue en `analisis`: la IA
+    # si lo juzgo viable y el analisis esta guardado. Lo que no hace es
+    # salir.
+    notificables = filtrar_notificables(viables)
+    bloqueadas = len(viables) - len(notificables)
+    if bloqueadas:
+        resumen["hard_reject"] = bloqueadas
+        for _p, _a in viables:
+            _mot = str((_a or {}).get("hard_reject") or "").strip()
+            if _mot:
+                _log(f"   [!] hard-reject: {_mot[:74]}")
+
+    top = notificables[: config.MAX_NOTIFICACIONES]
+    if len(notificables) > config.MAX_NOTIFICACIONES:
         _log(
-            f"Tope: {len(viables)} viables -> notificando las "
+            f"Tope: {len(notificables)} notificables -> notificando las "
             f"{config.MAX_NOTIFICACIONES} con mejor puntaje"
         )
 

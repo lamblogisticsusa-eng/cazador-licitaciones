@@ -24,6 +24,7 @@ MODULOS = [
     "telegram_notify.py", "label.py", "scanner.py", "quota.py", "kyo.py",
     "menu.py", "distribuidores.py", "main.py", "complejidad.py",
     "friction_engine.py", "pliego.py", "diamond_engine.py",
+    "hard_reject.py",
 ]
 
 FALLA = 0

@@ -336,6 +336,27 @@ DIAMANTE_GANANCIA_MIN = _int("DIAMANTE_GANANCIA_MIN", 8000)
 # modo que 15.000 son 15.000 caracteres con contenido y no huecos.
 DIAMANTE_EXCERPT_CHARS = _int("DIAMANTE_EXCERPT_CHARS", 15000)
 
+# --- Bloqueo duro previo a la notificacion (Fase 13) ---
+#
+# El diamante decide si un aviso se PINTA bonito; esto decide si SALE. Es la
+# compuerta que esta justo antes de telegram_notify.enviar, y es
+# incondicional: no hay flag que la apague, porque la pregunta no es "cual
+# prefiero ver" sino "cual puedo ofertar sin quemar el nombre".
+#
+# Los dos de abajo son UMBRALES, no preferencias: un aviso que no los
+# demuestra no se notifica. Se separan de DIAMANTE_* a proposito, aunque
+# hoy valgan lo mismo: cambiar cuanto vale un diamante no puede cambiar
+# cuantos dias se necesitan para montar una oferta.
+#
+# Dias minimos hasta el cierre. Cinco es el colchon para pedir cotizacion,
+# confirmar stock y montar la oferta; con menos, la notificacion llega
+# tarde y el aviso ya esta perdido.
+HARD_REJECT_MIN_DIAS = _int("HARD_REJECT_MIN_DIAS", 5)
+# Ganancia neta MINIMA, contra `ganancia_neta_usd`, que es la ganancia
+# MENOS el factoring. Contra la bruta el umbral se salta solo: una
+# operacion de 8.000 bruta son ~7.700 netas, o sea que no llega.
+HARD_REJECT_MIN_GANANCIA = _int("HARD_REJECT_MIN_GANANCIA", 8000)
+
 GEMINI_TEMPERATURE = _float("GEMINI_TEMPERATURE", 0.2)
 GEMINI_THINKING_BUDGET = _int("GEMINI_THINKING_BUDGET", 0)
 # Espera ante un 503 antes de cambiar de modelo. Lasweapon documented
@@ -574,7 +595,12 @@ PSC_COMERCIAL_INDICE = {
     "43": ["4320", "4330", "4340", "4350"],   # bombas, valvulas, filtros
     "53": ["5330", "5340", "5345", "5350"],   # suministros y herramientas
     "58": ["5820", "5840", "5890"],            # comunicaciones y radionavegacion
-    "16": ["1610", "1620", "1630", "1650"],   # comunicacion y defensa electronica
+    # 1650 NO va: es PSC de armamento/aviacion y esta en la lista de
+    # bloqueo duro (Fase 13). Pedirlo gastaba una peticion del barrido en
+    # devolver avisos que luego no se podian notificar, o sea un codigo
+    # muerto que empujaba a otros fuera del tope diario. Quedan 1610,
+    # 1620 y 1630, que son electronica comercial de verdad.
+    "16": ["1610", "1620", "1630"],             # comunicacion y defensa electronica
 }
 
 # Cuantos codigos se refrescan POR BARRIDO. El indice entero son unos 60
