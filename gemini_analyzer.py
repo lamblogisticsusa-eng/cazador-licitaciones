@@ -1303,14 +1303,32 @@ def analizar(
         margen_neto = (ganancia_neta / valor * 100) if valor and ganancia_neta is not None else None
     else:
         # Sin unidades no se puede hacer la cuenta por unidad: se usa lo que
-        # haya dado la IA y se marca como poco fiable.
+        # haya dado la IA y se marca como poco verificable (Fase 14).
         ganancia_unidad = None
         costo_total = _num(datos.get("costo_total_usd"))
         ganancia_total = _num(datos.get("ganancia_total_usd"))
         margen_bruto = _num(datos.get("margen_bruto_porcentaje"))
         factoring = valor * config.FACTORING_PCT if valor else _num(datos.get("costo_factoring_usd"))
-        ganancia_neta = _num(datos.get("ganancia_total_usd"))
-        margen_neto = _num(datos.get("margen_neto_porcentaje"))
+        # Fase 14: esta rama devolvia `ganancia_total_usd` como si fuera
+        # neta. Era la bruta, con el factoring sin descontar, y con ella se
+        # decidia el orden de salida y se cruzaba el umbral de hard_reject:
+        # un aviso de $8.000 brutos entraba como si fueran $8.000 netos y
+        # encima encabezaba la lista. Se descuenta aqui con el mismo
+        # criterio que la rama de arriba.
+        if ganancia_total is not None and factoring is not None:
+            ganancia_neta = ganancia_total - factoring
+        else:
+            ganancia_neta = None
+        if valor and ganancia_neta is not None:
+            # El margen se recalcula en vez de tomarse tal cual de la IA,
+            # que es exactamente el numero que en el caso de arriba estaba
+            # inventado.
+            margen_neto = ganancia_neta / valor * 100
+        else:
+            # Sin valor no hay margen que calcular. La que dio la IA queda
+            # como unica referencia, y por eso esta estimacion sale marcada
+            # de baja certeza mas abajo.
+            margen_neto = _num(datos.get("margen_neto_porcentaje"))
 
     # El precio de oferta final, tal y como sale en la ficha, y la frase de
     # estrategia calculada con el. Se hacen aqui y no en la linea del return
@@ -1324,6 +1342,23 @@ def analizar(
             str(opp.get("noticeId"))[:8], _pct_descuento
             if _pct_descuento is not None else float("nan"),
         )
+
+    # --- Certeza de la estimacion (Fase 14, requisito 2) ---
+    # Se calcula aqui y no en el filtro porque las cuatro preguntas solo se
+    # pueden responder con el analisis ya montado: si la cuenta salio del
+    # recalculo o de la IA, que codigos trajo el aviso, y que descuento
+    # salio de la estrategia de arriba.
+    _recalculado = bool(cantidad and cantidad > 0 and pu_costo and pu_oferta)
+    _tiene_codigo = bool(_nsn(datos.get("nsn"))) or bool(
+        _lista(datos.get("numeros_parte")))
+    _tiene_detalle = bool(str(
+        datos.get("especificacion_tecnica_clave") or "").strip())
+    certeza_financiera, certeza_motivos = _certeza_financiera(
+        _recalculado, _tiene_codigo, _tiene_detalle, _pct_descuento)
+    if certeza_motivos:
+        log.info(
+            "Certeza financiera %s para %s: %s", certeza_financiera,
+            str(opp.get("noticeId"))[:8], "; ".join(certeza_motivos))
 
     # --- Diagnostico de friccion y viabilidad (Fase 9) ---
     # Se calcula aqui y no en Telegram porque es un JUICIO con reglas, no
@@ -1391,6 +1426,15 @@ def analizar(
         "ganancia_neta_usd": ganancia_neta,
         "margen_neto_porcentaje": margen_neto,
         "precio_oferta_sugerido_usd": oferta_final,
+        # --- Fase 14: certeza de la estimacion ---
+        # Va en el analisis por la misma razon que los escenarios y el
+        # diagnostico: es el dato con el que prioridad decide el orden de
+        # salida, y no puede depender de que alguien lo vuelva a montar.
+        # 'desconocida' no existe aqui porque este campo solo se escribe
+        # desde _analizar; prioridad lo trata como "media", o sea sin
+        # castigo, para que un registro legado no baje de golpe.
+        "certeza_financiera": certeza_financiera,
+        "certeza_motivos": certeza_motivos,
         # Los tres escenarios tacticos (100% / 97% / 95% del presupuesto),
         # ya con el factoring descontado y el margen contra el precio
         # ofertado. Se calcula aqui, y no solo en el mensaje de Telegram,
@@ -1533,6 +1577,53 @@ def _facilidad(valor) -> str:
         if rasgo in texto:
             return etiqueta
     return "COTS"
+
+
+def _certeza_financiera(recalculado: bool, tiene_codigo: bool,
+                        tiene_detalle: bool,
+                        pct_descuento: float | None) -> tuple[str, list[str]]:
+    """
+    Que tan defendible es la cifra financiera de un analisis.
+
+    Devuelve ('alta' | 'media' | 'baja', motivos). Es la respuesta al
+    segundo punto de Fase 14: no basta con que la ganancia neta supere el
+    umbral, hace falta que se pueda justificar delante de uno mismo.
+
+    Cuatro preguntas con peso igual, a proposito: ninguna salva a las
+    demas. Tres o mas flojas -> baja; una o dos -> media; ninguna -> alta.
+
+    NO es un veto. El veto lo sigue poniendo hard_reject (Fase 13) sobre la
+    ganancia neta, y un veto jamas llega aqui. Esto solo baja la prioridad
+    (prioridad.penalizacion_certeza), de modo que una estimacion floja pero
+    legal se VE en la lista, en vez de desaparecer sin que nadie se entere
+    de por que no aparecio.
+    """
+    motivos: list[str] = []
+    flojos = 0
+
+    if not recalculado:
+        flojos += 1
+        motivos.append("sin cantidad/precio unitario: la cifra la dio la IA "
+                       "y no se pudo recalcular")
+
+    if not tiene_codigo:
+        flojos += 1
+        motivos.append("sin P/N ni NSN: no se puede cotizar sin preguntar")
+
+    if not tiene_detalle:
+        flojos += 1
+        motivos.append("sin especificacion tecnica que respalde el precio")
+
+    if pct_descuento is not None and pct_descuento <= 0:
+        flojos += 1
+        motivos.append("ofertar al 100% del techo: la ganancia no tiene "
+                       "margen de descuento")
+
+    if flojos >= 3:
+        return "baja", motivos
+    if flojos >= 1:
+        return "media", motivos
+    return "alta", []
 
 
 def calcular_estrategia_oferta(presupuesto, precio_ofertar) -> tuple[str, float | None]:

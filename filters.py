@@ -360,6 +360,100 @@ def penalizacion_urgencia(opp: dict, texto: str = "",
     return 0, []
 
 
+# ==========================================================================
+#  Senales comerciales de viabilidad (Fase 14, requisito 1)
+# ==========================================================================
+#
+# No sustituyen a lo que ya sumaba el filtro (tangible +1, COTS +2, NAICS
+# de bienes +4, small business set-aside +2): cubren lo que NADIE miraba.
+#
+# Se detectan sobre el titulo y la descripcion CRUDA, que es lo que hay en
+# la mano cuando puntuar corre. El analisis todavia no existe, y bajar esto
+# al post-analisis habria costado una llamada a Gemini diaria para leer un
+# dato que esta escrito a la vista en el aviso.
+
+# NSN en formato completo 4-2-3-4, ej. 5340-00-236-1140. Es el codigo que
+# el mayorista estadounidense reconoce sin tener que preguntar nada.
+_RE_NS_N = re.compile(r"\b\d{4}-\d{2}-\d{3}-\d{4}\b")
+
+# P/N por su ETIQUETA y no por el numero suelto: "12345" aparece en mil
+# avisos y casi nunca es una parte, mientras que "P/N" casi nunca es otra
+# cosa.
+_RE_PN = re.compile(r"\b(?:p\s*/\s*n\.?|part\s*(?:number|no\.?)|"
+                    r"p\.?\s*no\.?|model\s*(?:number|no\.?))\b", re.I)
+
+# Mencion del NSN sin el formato completo ("NSN 5340"). Cuenta: quien lo
+# escribe asi ya tiene el catalogo delante.
+_RE_NS_N_MENCION = re.compile(r"\b(?:national\s+stock\s+number|nsn)\b", re.I)
+
+# Especificacion comercial explicita. "commercial packaging" y "commercial
+# grade" NO cuentan: lo pide tambien un pliego MIL, y ahi lo comercial es
+# el embalaje, no el producto.
+_RE_SPEC_COMERCIAL = re.compile(
+    r"\b(?:commercial\s+(?:item|product|specification|off[- ]the[- ]shelf|"
+    r"catalog\w*|available)|commercially\s+available|cots|"
+    r"catalog\s+item)\b", re.I)
+
+# "brand name or equal" y sus variantes. NO matchea "brand name only": eso
+# esta en PALABRAS_CERTIFICACION_DUROS y tiene que seguir restando, porque
+# dice exactamente lo contrario.
+_RE_MARCA_O_EQUAL = re.compile(
+    r"\b(?:brand[\s-]*name\s+or\s+equal|or\s+equal|or\s+an\s+equal)\b", re.I)
+
+
+def bonos_comerciales(texto: str) -> tuple[int, list[str]]:
+    """
+    Bonos por senales de compra comercial. Devuelve (puntos, motivos).
+
+    `texto` es el combo que puntuar ya arma (titulo + descripcion cruda de
+    SAM, minusculas): el bloque mas completo que existe en ese momento.
+
+    Suma, nunca resta, y jamas revoca un veto. Los que si deciden solos
+    --set-aside ilegal, certificacion de origen de defensa, fecha vencida,
+    aviso vacio-- devuelven ANTES de llegar aqui, y siguen mandando solos
+    (esta comprobado en los tests).
+
+    Sobre las penalizaciones BLANDAS si pueden pesar, y eso es a proposito:
+    -7 de certificacion inaccesible y -5 de servicio no son vetos, estan
+    declarados como "peso alto, no veto" en filters.puntuar, para que en
+    caso de duda lo resuelva Gemini con la descripcion completa. Un aviso
+    que cruza el piso de viabilidad sigue yendo ahi, que es el sitio donde
+    se toma esa decision.
+    """
+    if not texto or not texto.strip():
+        return 0, []
+
+    puntos = 0
+    motivos: list[str] = []
+
+    if _RE_MARCA_O_EQUAL.search(texto):
+        w = config.BONO_MARCA_O_EQUAL
+        puntos += w
+        motivos.append(f"marca o igual (+{w}): acepta producto comercial "
+                       f"equivalente, no marca cerrada")
+
+    if _RE_SPEC_COMERCIAL.search(texto):
+        w = config.BONO_ESPEC_COMERCIAL
+        puntos += w
+        motivos.append(f"especificacion comercial explicita (+{w})")
+
+    _m_ns_n = _RE_NS_N.search(texto)
+    if _m_ns_n:
+        codigo = f"NSN {_m_ns_n.group(0)}"
+    elif _RE_NS_N_MENCION.search(texto):
+        codigo = "NSN mencionado"
+    elif _RE_PN.search(texto):
+        codigo = "P/N"
+    else:
+        codigo = ""
+    if codigo:
+        w = config.BONO_CODIGO_IDENTIFICADO
+        puntos += w
+        motivos.append(f"{codigo} identificado (+{w}): cotizable sin preguntas")
+
+    return puntos, motivos
+
+
 def puntuar(opp: dict, descripcion: str = "") -> tuple[int, list[str]]:
     """
     Devuelve (puntaje, motivos). Los motivos se muestran en /debug para que
@@ -505,10 +599,14 @@ def puntuar(opp: dict, descripcion: str = "") -> tuple[int, list[str]]:
     # descubrir lo que ya sabemos. Peso alto, no veto: si queda duda, que lo
     # decida Gemini con la descripcion completa.
 
-    certs = [c for c in config.PALABRAS_CERTIFICACION if c in combo]
+    # "or equal" queda FUERA de aqui en Fase 14: ver bonos_comerciales.
+    # Es la senal de que el aviso acepta producto comercial, no una barrera.
+    # "authorized distributor" sigue siendo condicionante suave.
+    certs = [c for c in config.PALABRAS_CERTIFICACION if c in combo
+             and c not in config.CERTS_BONIFICADOS]
     if certs:
-        # "or equal" y "authorized distributor" son condicionantes suaves;
-        # las certificaciones de seguridad si son un veto practico.
+        # "authorized distributor" es condicionante suave; las certificaciones
+        # de seguridad si son un veto practico.
         duros = [c for c in certs if c in config.PALABRAS_CERTIFICACION_DUROS]
         if duros:
             puntos -= 7
@@ -607,6 +705,17 @@ def puntuar(opp: dict, descripcion: str = "") -> tuple[int, list[str]]:
     # --- Avisos sin descripcion: no sirve analizarlos ---
     if not descripcion.strip() and not titulo.strip():
         return -100, ["Aviso sin titulo ni descripcion"]
+
+    # --- Senales comerciales de viabilidad (Fase 14, +) ---
+    # Van al ULTIMO lugar a proposito. Es una lista de sumas: este bloque
+    # no puede pisar ninguno de los vetos de arriba, que devuelven antes de
+    # llegar aqui (set-aside ilegal, ITAR, servicio, destino extranjero,
+    # fecha vencida, aviso vacio). Se aplica solo a quien ya aguanto todo
+    # lo demas, que es exactamente el alcance que tiene.
+    w_senales, motivos_senales = bonos_comerciales(combo)
+    if w_senales:
+        puntos += w_senales
+        motivos.extend(motivos_senales)
 
     return puntos, motivos
 

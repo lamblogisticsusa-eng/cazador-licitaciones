@@ -357,6 +357,56 @@ HARD_REJECT_MIN_DIAS = _int("HARD_REJECT_MIN_DIAS", 5)
 # operacion de 8.000 bruta son ~7.700 netas, o sea que no llega.
 HARD_REJECT_MIN_GANANCIA = _int("HARD_REJECT_MIN_GANANCIA", 8000)
 
+# --- Senales comerciales de viabilidad (Fase 14) ---
+#
+# El hard_reject decide si SALE; esto decide CUANTA PRIORIDAD tiene entre
+# los que salen. Son senales de que el aviso es COMPRABLE y cotizable para
+# un revendedor, no de que es bueno: un "brand name or equal" es la
+# confirmacion de que el gobierno acepta producto comercial en vez de
+# exigir una marca cerrada que L.A.M.B. no distribuye.
+#
+# Antes "or equal" estaba en PALABRAS_CERTIFICACION y RESTABA -3, o sea
+# que la senal mas clara de compra comercial penalizaba. Se invierte en
+# filters.bonos_comerciales, que es donde se aplica.
+BONO_MARCA_O_EQUAL = _int("BONO_MARCA_O_EQUAL", 4)
+# Especificacion comercial explicita: "commercial specification", "commercial
+# item", "COTS"... "commercial packaging" a solas NO cuenta, porque lo pide
+# tambien un pliego MIL y ahi lo comercial no es el producto.
+BONO_ESPEC_COMERCIAL = _int("BONO_ESPEC_COMERCIAL", 3)
+# P/N o NSN escrito en el texto. Es la diferencia entre cotizar una pieza
+# y cotizar "repuestos varios": con codigo el mayorista responde precio,
+# sin el solo responde preguntas.
+BONO_CODIGO_IDENTIFICADO = _int("BONO_CODIGO_IDENTIFICADO", 3)
+
+# --- Prioridad de notificacion (Fase 14) ---
+#
+# Un solo numero 0..100 para ordenar, en vez del par (margen, puntos) que
+# usaba el escaner. Ese par tenia un fallo concreto y medido: ordenaba SOLO
+# por margen neto, de modo que una oportunidad de $500 netos al 40% salia
+# por encima de una de $9.000 netos al 28%. Para quien revende, la
+# ganancia en dolares manda; el margen importa porque dice si aguanta un
+# imprevisto, pero nunca por encima de cuanto entra.
+#
+# Los tres pesos suman 100 a proposito: la prioridad es legible en una
+# linea del log y se puede repartir a mano sin reescalar nada.
+PRIORIDAD_PESO_GANANCIA = _int("PRIORIDAD_PESO_GANANCIA", 55)
+PRIORIDAD_PESO_MARGEN = _int("PRIORIDAD_PESO_MARGEN", 25)
+PRIORIDAD_PESO_DIAS = _int("PRIORIDAD_PESO_DIAS", 20)
+
+# Los topes: cada factor se normaliza contra su tope y lo que pasa de el
+# no suma mas. Sin tope, la ganancia en dolares aplastaria a los otros dos.
+PRIORIDAD_GANANCIA_TOPE = _float("PRIORIDAD_GANANCIA_TOPE", 30000.0)
+# Margen neto por encima del cual la operacion se considera sana. El
+# factoring ya esta descontado a esta altura, asi que este numero es de
+# verdad, no el bruto.
+PRIORIDAD_MARGEN_SANO = _float("PRIORIDAD_MARGEN_SANO", 25.0)
+PRIORIDAD_DIAS_TOPE = _int("PRIORIDAD_DIAS_TOPE", 30)
+
+# La bajada por estimacion de baja certeza (requisito 2). No es un veto:
+# hard_reject ya se ocupa de los casos extremos. Aqui lo que se castiga es
+# una estimacion que no se puede defender, para que no encabece la lista.
+PRIORIDAD_CASTIGO_BAJA = _int("PRIORIDAD_CASTIGO_BAJA", 15)
+
 GEMINI_TEMPERATURE = _float("GEMINI_TEMPERATURE", 0.2)
 GEMINI_THINKING_BUDGET = _int("GEMINI_THINKING_BUDGET", 0)
 # Espera ante un 503 antes de cambiar de modelo. Lasweapon documented
@@ -1061,6 +1111,14 @@ PALABRAS_CERTIFICACION = {
     "oem approved", "manufacturer authorized", "authorized distributor",
     "sole source", "sole-source", "brand name only", "or equal",
 }
+
+# De ese mismo set, la UNICA que cambia de signo en Fase 14. "or equal" es
+# el gobierno diciendo que acepta producto comercial equivalente: no es una
+# condicion de acceso, es la invitacion a ofertar con lo que L.A.M.B. ya
+# vende. Se saca del descuento de filters.puntuar y pasa a
+# filters.bonos_comerciales, que la bonifica. "brand name only" se queda
+# donde estaba, en PALABRAS_CERTIFICACION_DUROS, porque dice lo contrario.
+CERTS_BONIFICADOS = frozenset({"or equal"})
 
 # Servicio disfrazado de producto: la palabra "repair"/"overhaul" convierte la
 # venta en un servicio, y los servicios no son el negocio.

@@ -14,6 +14,7 @@ import complejidad
 import config
 import filters
 import gemini_analyzer
+import prioridad
 import quota
 import sam_api
 import store
@@ -908,21 +909,27 @@ def escanear(chat_id: str, dias: int | None = None, progreso=None) -> dict:
             f"{resumen['ia_estado']['minutos_restantes']} min."
         )
 
-    # "Las mejores" se ordenan por margen NETO, que es la metrica de decision
-    # de verdad, y no solo por el puntaje previo del filtro: un aviso con
-    # puntaje 9 y margen neto 13% es peor negocio que uno de 8 con 28%.
+    # Fase 14: la clave de orden dejo de ser (margen, puntos). Ese par era
+    # lexicografico y en la practica mandaba SOLO el margen neto: un aviso
+    # de $500 netos al 40% salia por encima de uno de $9.000 netos al 28%,
+    # que es al reves de lo que conviene a quien revende. Ahora es una
+    # prioridad compuesta (prioridad.orden) que mezcla ganancia neta,
+    # margen neto, dias de colchon y senales comerciales del filtro, con el
+    # margen neto quedando ademas como desempate para no perder la lectura
+    # de siempre.
     def _clave(item):
-        puntos, a = item
+        puntos_previos, a = item
         neto = a.get("margen_neto_porcentaje")
         if not isinstance(neto, (int, float)):
             neto = -1.0
-        return (neto, puntos)
+        return prioridad.orden(int(puntos_previos or 0), a, neto)
 
     viables.sort(key=_clave, reverse=True)
     for puntos, a in viables:
         neto = a.get("margen_neto_porcentaje")
         _log(
-            f"   [OK] VIABLE [{puntos}] margen neto "
+            f"   [OK] VIABLE [{puntos}] prioridad "
+            f"{prioridad.prioridad(puntos, a)[0]:.0f} margen neto "
             f"{neto if isinstance(neto, (int, float)) else '?'}%: "
             f"{a['title'][:52]}"
         )
