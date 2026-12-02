@@ -808,6 +808,19 @@ def throttle(respuesta: requests.Response) -> None:
         log.error("SAM.gov: cuota agotada. Se puede volver a usar en %s", siguiente)
 
 
+# --- Sonda del set-aside en la consulta (Fase 15) -------------------------
+#
+# None = todavia no se ha comprobado, True = el parametro responde, False =
+# se ha desactivado tras el control porque filtraba a cero.
+#
+# Existe porque config.SAM_SET_ASIDE_QRY apunta a un parametro que no se
+# pudo verificar en vivo. Un parametro mal escrito puede devolver 0 avisos
+# sin ningun error, que es la peor falla posible: el bot sigue arrancando,
+# no notifica nada y nadie se entera. La sonda lo impide pidiendo el mismo
+# bloque SIN el parametro la primera vez que el filtrado sale vacio.
+_SET_ASIDE_OK: bool | None = None
+
+
 def _bloque(desde: datetime, hasta: datetime, ptype: str,
             rdl_desde: str = "", rdl_hasta: str = "",
             ccode: str = "") -> tuple[list[dict], int]:
@@ -826,6 +839,10 @@ def _bloque(desde: datetime, hasta: datetime, ptype: str,
     Devuelve (lote, totalRecords). El total se necesita para avisar del
     truncamiento, y antes se perdia porque solo se devolvia el lote.
     """
+    # Declarado AQUI arriba y no junto a la asignacion: Python no deja
+    # leer un nombre y luego declararlo global en el mismo bloque, y este
+    # parametro se lee al montar `params`.
+    global _SET_ASIDE_OK
     params = {
         "api_key": config.SAM_API_KEY,
         "postedFrom": _fecha(desde),
@@ -840,6 +857,12 @@ def _bloque(desde: datetime, hasta: datetime, ptype: str,
         params["rdlto"] = rdl_hasta
     if ccode:
         params["ccode"] = str(ccode)
+    # Set-aside acotando la bajada (Fase 15). Solo si esta configurado y la
+    # sonda no lo ha desactivado; vacio = exactamente el comportamiento de
+    # siempre, que es ademas lo que fija test_hard_reject.
+    _set_aside = str(config.SAM_SET_ASIDE_QRY or "").strip()
+    if _set_aside and _SET_ASIDE_OK is not False:
+        params["setAside"] = _set_aside
 
     r = _get(params)
     throttle(r)
@@ -860,6 +883,52 @@ def _bloque(desde: datetime, hasta: datetime, ptype: str,
         total = int(total)
     except (TypeError, ValueError):
         total = 0
+
+    # --- Sonda del set-aside (Fase 15, requisito 1) -----------------------
+    # Corre UNA vez, en el primer bloque que salga vacio con el parametro
+    # puesto. Pide el mismo bloque SIN el parametro:
+    #
+    #   control con avisos y filtrado vacio  -> el parametro esta filtrando
+    #       de mas (o mal): se apaga para el resto del proceso y se avisa
+    #       con log.error, que es donde se mira cuando el bot no trae nada.
+    #   control tambien vacio                -> la ventana no tiene avisos
+    #       y el parametro no tiene la culpa: se da por bueno.
+    #
+    # El resultado practico es que la consulta NUNCA puede quedarse en 0
+    # por esta razon sin que aparezca en el log, y en el peor de los casos
+    # se comporta exactamente como antes del cambio.
+    if _set_aside and _SET_ASIDE_OK is None and total == 0 and not lote:
+        params_ctrl = dict(params)
+        params_ctrl.pop("setAside", None)
+        total_c, lote_c = 0, []
+        try:
+            rc = _get(params_ctrl)
+            throttle(rc)
+            dc = rc.json()
+            lote_c = dc.get("opportunitiesData") or []
+            try:
+                total_c = int(dc.get("totalRecords"))
+            except (TypeError, ValueError):
+                total_c = 0
+        except Exception as e:
+            # Sin control no se puede juzgar: se da por bueno el parametro
+            # y se sigue, que es lo que se haria sin el cambio.
+            _SET_ASIDE_OK = True
+            log.warning("sonda set-aside: control no disponible (%s)", e)
+        else:
+            if total_c > 0 or lote_c:
+                _SET_ASIDE_OK = False
+                log.error(
+                    "SAM.gov ignoró o rechazó setAside=%s: el bloque filtrado "
+                    "trae 0 avisos y el mismo bloque sin el parametro trae %d. "
+                    "Se desactiva el acotado de set-aside para el resto del "
+                    "proceso. Para apagarlo a mano: SAM_SET_ASIDE_QRY=\"\".",
+                    _set_aside, total_c,
+                )
+                lote, total = lote_c, total_c
+            else:
+                _SET_ASIDE_OK = True
+
     if total > len(lote):
         log.warning(
             "Bloque %s..%s%s truncado: SAM.gov dice %d registros y devolvio "

@@ -29,11 +29,17 @@ DOS DECISIONES QUE ESTAN ESCRITAS AQUI Y NO SE DISCUTEN:
      verificable, no hay notificacion: lo que no se puede afirmar no se
      afirma. Un aviso sin esas dos cifras no puede demostrar los dias ni
      los dolares, y mandarlo seria confiar en el silencio.
+     LA UNICA EXCEPCION es el presupuesto no publicado (Fase 15, requisito
+     3): si el gobierno no puso monto, no hay cifra que demostrar, y ahi
+     manda el puntaje COMERCIAL en vez de la ganancia. No es un bypass del
+     umbral de 8.000: es otro umbral distinto, sobre otra pregunta, y el
+     aviso sale ademas marcado como "Presupuesto no publicado - Evaluar
+     cotizacion". Ver `_motivo`, seccion 2c.
   2. GANANCIA NETA, NO BRUTA. El umbral se mide contra
      `ganancia_neta_usd`, que en gemini_analyzer es
-     `ganancia_total - factoring`. Ademas se comprueba que no supere el
-     valor del contrato: una ganancia mayor que el contrato es un numero
-     inflado, y un numero inflado no es un umbral, es un error.
+     `ganancia_total - factoring - flete`. Ademas se comprueba que no
+     supere el valor del contrato: una ganancia mayor que el contrato es
+     un numero inflado, y un numero inflado no es un umbral, es un error.
 """
 from __future__ import annotations
 
@@ -80,6 +86,12 @@ PALABRAS_BLOQUEO = (
 # Clausulas, estandares o requisitos de alta friccion. Van en la
 # descripcion o en el texto extraido del pliego, que es donde estan: el
 # resumen de SAM.gov nunca trae el 52.209-3, esta en el PDF.
+#
+# Fase 15: se anaden los dos que faltaban del requerimiento, la
+# calificacion QPL/QML OBLIGATORIA y la fabricacion a plano (build to
+# print). Los dos son exactamente el mismo problema que "FIRST ARTICLE" y
+# "TECHNICAL DATA PACKAGE": convierten comprar un producto comercial en
+# presentar un programa industrial.
 CLAUSULAS_BLOQUEO = (
     "FIRST ARTICLE",
     "52.209-3",
@@ -92,22 +104,107 @@ CLAUSULAS_BLOQUEO = (
     "MIL-STD-2073",
     "MIL-STD-130",
     "252.211-7003",
+    # --- Fase 15: calificacion obligatoria y fabricacion a plano ---
+    "QUALIFIED PRODUCT LIST",
+    "QUALIFIED MANUFACTURER LIST",
+    "QPL",
+    "QML",
+    "SOURCE CONTROLLED DRAWING",
+    "BUILD TO PRINT",
+    "BUILD-TO-PRINT",
+    "MANUFACTURE TO PRINT",
+    "MANUFACTURED TO PRINT",
 )
+
+# --- Servicios puros, obra y friccion operativa (Fase 15, requisito 2) ----
+#
+# El arquetipo que Kyomoto NO quiere: contratos cuya obligacion principal es
+# prestar personas, tiempo o obra, no entregar bienes fisicos nuevos.
+#
+# PRECISION SOBRE VOLUMEN, a proposito. Aqui NO entra "maintenance",
+# "installation", "construction" ni "consulting" a solas: esas palabras
+# aparecen dentro de la descripcion de un producto perfectamente comprable
+# ("spares for the maintenance of the generator", "construction materials"
+# en el PSC 4520), y un veto sobre una palabra suelta se comeria el
+# catalogo entero. Solo entran FORMULAS de contrato de servicio, que no
+# pueden escribirse en una orden de compra de productos.
+#
+# filters.puntuar ya se ocupa del relleno de servicio (NAICS de servicios
+# = veto, tres terminos de servicio en el titulo = veto, -5 por oculto).
+# Esto es la capa de despues, para el que llego hasta aqui con el texto
+# completo del pliego en la mano.
+SERVICIOS_BLOQUEO = (
+    # Mano de obra y personal
+    "LABOR ONLY",
+    "MANPOWER",
+    "PERSONNEL SERVICES",
+    "STAFFING SERVICES",
+    "TIME AND MATERIALS",
+    "LABOR HOUR",
+    "LABOR HOURS",
+    # Consultoria y soporte
+    "CONSULTING SERVICES",
+    "ADVISORY SERVICES",
+    "MANAGEMENT SUPPORT",
+    "IT SUPPORT SERVICES",
+    "HELP DESK SUPPORT",
+    "SYSTEM INTEGRATION SERVICES",
+    # Servicios recurrentes en sitio
+    "RECURRING MAINTENANCE",
+    "ONGOING MAINTENANCE",
+    "MAINTENANCE SERVICES",
+    "MAINTENANCE CONTRACT",
+    "JANITORIAL",
+    "CUSTODIAL",
+    "LANDSCAPING",
+    "SNOW REMOVAL",
+    # Obra civil
+    "CONSTRUCTION OF",
+    "CONSTRUCTION SERVICES",
+    "CIVIL WORKS",
+    "PUBLIC WORKS",
+    "PAVEMENT REPAIR",
+    "ROADWAY REPAIR",
+    "RENOVATION OF",
+    "BUILDING REPAIR",
+    # Arrendamientos
+    "LEASE OF",
+    "LEASE AGREEMENT",
+    "RENTAL OF EQUIPMENT",
+    # Software a medida
+    "SOFTWARE DEVELOPMENT",
+    "DEVELOP SOFTWARE",
+    "CUSTOM SOFTWARE",
+    "SOFTWARE AS A SERVICE",
+    "HELPDESK SOFTWARE",
+)
+
+
+# Tokens que necesitan limites de palabra a los dos lados.
+#
+# `B-1` es el caso original: sin limites `\bB-1\b` pasaria a casar dentro
+# de cualquier parte que lo traiga ("XB-1"), y con ellos solo matchea como
+# token suelto, que es como lo escribe SAM.gov en un titulo de valvula.
+#
+# Fase 15: `QPL` y `QML` entran en la misma lista por el motivo contrario
+# pero igual de importante: son cadenas de TRES letras, y sin limites
+# casarian dentro de numeros de parte, codigos y cualquier texto raro.
+# Con limites, "QPL-81785" SI matchea (el guion es frontera) y "123QPL45"
+# no, que es exactamente la distincion que hace falta.
+#
+# El resto son cadenas largas y distintivas, donde casar el substring basta
+# y es mas permisivo con las variantes de espaciado: "MIL-PRF-" termina en
+# guion, y darle `\b` al final dejaria de matchear "MIL-PRF-81785", porque
+# la frontera despues de un guion no existe si viene un espacio.
+_CON_LIMITES = frozenset({"B-1", "QPL", "QML"})
 
 
 def _patron(token: str) -> re.Pattern:
     """
     El regex de un token, en cualquier mayuscula.
-
-    `B-1` es el UNICO que necesita limites de palabra: sin ellos
-    `\bB-1\b` pasaria a casar dentro de cualquier parte que lo traiga
-    ("XB-1"), y con ellos solo matchea como token suelto, que es como lo
-    escribe SAM.gov en un titulo de valvula. El resto son cadenas largas
-    y distintivas, donde casar el substring basta y es mas permisivo con
-    las variantes de espaciado.
     """
-    if token == "B-1":
-        return re.compile(r"\bB-1\b", re.I)
+    if token in _CON_LIMITES:
+        return re.compile(r"\b%s\b" % re.escape(token), re.I)
     return re.compile(re.escape(token), re.I)
 
 
@@ -116,6 +213,7 @@ def _patron(token: str) -> re.Pattern:
 _PALABRAS = tuple((t, _patron(t)) for t in PALABRAS_BLOQUEO)
 _CLAUSULAS = tuple((t, _patron(t)) for t in CLAUSULAS_BLOQUEO)
 _OFICINAS = tuple((t, _patron(t)) for t in OFICINAS_ALTO_RIESGO)
+_SERVICIOS = tuple((t, _patron(t)) for t in SERVICIOS_BLOQUEO)
 
 # El PSC con limites de palabra: "1650" no puede casar dentro de "51650".
 _PSC = re.compile(r"\b(?:%s)\b" % "|".join(re.escape(c) for c in PSC_BLOQUEADO),
@@ -235,6 +333,14 @@ def _motivo(a: dict, texto: str) -> str:
         if p.search(haystack):
             return f"clausula de alta friccion: {token}"
 
+    # --- 1e) Servicios puros, obra, arrendamiento, software a medida ------
+    # Fase 15. Van las FORMULAS de contrato de servicio, nunca una palabra
+    # suelta: ver SERVICIOS_BLOQUEO por que "maintenance" o "construction"
+    # a solas descartarian productos legitimos.
+    for token, p in _SERVICIOS:
+        if p.search(haystack):
+            return f"arquetipo de servicio u obra: {token}"
+
     # --- 2a) Set-aside obligatorio ---------------------------------------
     if not _set_aside_pyme(a.get("set_aside")):
         detalle = str(a.get("set_aside") or "").strip()[:40]
@@ -254,6 +360,32 @@ def _motivo(a: dict, texto: str) -> str:
     # --- 2c) Ganancia neta ------------------------------------------------
     ganancia = _moneda(a.get("ganancia_neta_usd"))
     if ganancia is None:
+        # --- Presupuesto no publicado (Fase 15, requisito 3) ---
+        #
+        # Muchas licitaciones civiles (DOE, USDA, DOI, VA...) llegan SIN
+        # monto estimado. Sin monto no hay valor, sin valor no hay ganancia
+        # calculable, y aqui se devolvia "sin ganancia neta verificable":
+        # el aviso moria, pero la causa real -que el gobierno no publico
+        # el presupuesto- no aparecia en ningun log.
+        #
+        # Esta rama NO relaja el umbral de 8.000 dolares: lo sustituye por
+        # otro distinto sobre el puntaje COMERCIAL, que es lo unico que
+        # queda cuando no hay cifras. Un aviso sin presupuesto y con senal
+        # comercial floja sigue bloqueado, que es lo que toca.
+        #
+        # La condicion es `is False` y no `not`: los registros antiguos y
+        # los analisis de los tests no traen la clave, y a ellos les sigue
+        # correspondiendo el fallo cerrado de siempre.
+        if a.get("presupuesto_publicado") is False:
+            puntos = _entero(a.get("puntaje_comercial"))
+            umbral = config.PUNTAJE_MINIMO_SIN_PRESUPUESTO
+            if puntos is not None and puntos >= umbral:
+                return ""
+            if puntos is None:
+                return ("presupuesto no publicado y sin puntaje comercial "
+                        "que lo respalde")
+            return (f"presupuesto no publicado y puntaje comercial {puntos} "
+                    f"por debajo de {umbral}")
         return "sin ganancia neta verificable"
     if ganancia < config.HARD_REJECT_MIN_GANANCIA:
         return (f"ganancia neta ${ganancia:.2f} por debajo de "

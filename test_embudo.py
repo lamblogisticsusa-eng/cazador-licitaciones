@@ -117,7 +117,11 @@ def _bajar_descripciones(candidatos):
 # Acepta la firma completa de la real, incluido el cortacircuitos:
 # scanner la llama con continuar=... y un fake con la firma corta revienta
 # con TypeError, y el sintoma es "llego 0 a Gemini" sin explicacion.
-def _analizar(opp, desc, lugar, continuar=None, degradado=False):
+# Fase 15: la firma tiene que seguir la de gemini_analyzer.analizar, que
+# ahora recibe tambien `puntos` (el puntaje que filters.puntuar ya dio al
+# aviso). Si no se replica aqui, el escaner le pasa un kwarg que este
+# doble no entiende y TODO el lote muere con TypeError.
+def _analizar(opp, desc, lugar, continuar=None, degradado=False, puntos=None):
     ANALIZADOS.append((opp["noticeId"], bool(desc.strip())))
     return {
         "notice_id": opp["noticeId"],

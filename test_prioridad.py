@@ -391,8 +391,11 @@ check("La ganancia NETA es menor que la bruta (el factoring se descuento)",
       and a["ganancia_neta_usd"] < a["ganancia_total_usd"],
       f"-> neta {a['ganancia_neta_usd']} vs bruta {a['ganancia_total_usd']}")
 
-_esperado = 10000 - 50000 * config.FACTORING_PCT
-check(f"neta = bruta - factoring ({_esperado:,.2f})",
+# Fase 15: la neta es ya BRUTA - factoring - flete, con el mismo flete
+# que aplico gemini_analyzer (lugar="Arizona" -> CONUS -> multiplicador 1).
+_flete = 50000 * config.FLETE_PCT * a.get("multiplicador_flete", 1.0)
+_esperado = 10000 - 50000 * config.FACTORING_PCT - _flete
+check(f"neta = bruta - factoring - flete ({_esperado:,.2f})",
       abs(a["ganancia_neta_usd"] - _esperado) < 0.01,
       f"-> {a['ganancia_neta_usd']}")
 
@@ -423,9 +426,13 @@ BUENA = '''{
 }'''
 
 b = _analizar_con(BUENA, _OPP, desc="fifty laptops")
-check("La rama buena sigue restando factoring igual",
-      abs(b["ganancia_neta_usd"] - (12500 - 72500 * config.FACTORING_PCT))
-      < 0.01, f"-> {b['ganancia_neta_usd']}")
+# Fase 15: la rama buena resta factoring Y flete. El flete se recalcula
+# desde config para que el test sobreviva a un cambio de FLETE_PCT.
+_b_flete = 72500 * config.FLETE_PCT * b.get("multiplicador_flete", 1.0)
+check("La rama buena sigue restando factoring y flete",
+      abs(b["ganancia_neta_usd"]
+          - (12500 - 72500 * config.FACTORING_PCT - _b_flete)) < 0.01,
+      f"-> {b['ganancia_neta_usd']}")
 # Aqui la oferta ES el techo (72,500 = 50 x 1,450), o sea que no hay
 # margen de descuento: es justo el caso que el encargo dice bajar de
 # prioridad. No se esconde, se marca.

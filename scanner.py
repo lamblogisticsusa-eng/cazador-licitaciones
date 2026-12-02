@@ -246,6 +246,102 @@ def _publicar_embudo(resumen: dict) -> None:
     resumen["embudo_texto"] = desglose_embudo(resumen)
 
 
+# Las etiquetas de hard_reject que traen cifras o un token variable. Se
+# listan aqui y no se deducen de la frase porque el motivo esta escrito
+# para un humano que lee UN aviso, con su HIMARS y sus 3 dias concretos.
+_ETIQUETAS_HARD_REJECT = (
+    "oficina de alto riesgo",
+    "PSC de armamento o defensa",
+    "palabra clave de defensa",
+    "clausula de alta friccion",
+    "arquetipo de servicio u obra",
+    "sin Small Business Set-aside",
+    "cierre demasiado pronto",
+    "presupuesto no publicado",
+    "sin fecha de cierre verificable",
+    "sin ganancia neta verificable",
+    "registro no legible",
+    "no se pudo validar",
+)
+
+
+def _clave_hard_reject(motivo: str) -> str:
+    """
+    La REGLA de hard_reject que fallo, a partir de su frase completa.
+
+    Siete avisos bloqueados con siete cifras distintas son UNA regla en el
+    resumen, no siete. Lo que no se reconoce se devuelve tal cual y
+    recortado: inventar una etiqueta para un motivo nuevo seria ocultarlo,
+    no agruparlo.
+    """
+    m = str(motivo or "").strip()
+    if not m:
+        return ""
+    if m.startswith("ganancia neta"):
+        if "mayor que el contrato" in m:
+            return "ganancia mayor que el contrato (cifra inflada)"
+        return "ganancia neta por debajo del minimo"
+    for etiqueta in _ETIQUETAS_HARD_REJECT:
+        if m.startswith(etiqueta):
+            return etiqueta
+    return m[:60]
+
+
+def resumen_ciclo(resumen: dict | None = None) -> str:
+    """
+    El resumen estadistico de FIN DE CICLO (Fase 15, requisito 4).
+
+    Existe porque el reporte anterior era un numero suelto ("SAM.gov
+    devueltos: 412 | Pasaron filtro: 40") y no respondia la pregunta de
+    verdad: ¿por que entro o salio CADA licitacion? Aqui salen, en el
+    orden en que se aplican, las descargadas, las ya vistas, las que se
+    cayo cada regla de filtro, las que se cayo cada regla de hard_reject,
+    y cuantas llegaron a la IA y a Telegram.
+
+    Es observabilidad, no logica: NUNCA lanza. Un resumen que revienta
+    dentro del ciclo no puede ser el motivo de que el ciclo falle, asi que
+    cualquier excepcion devuelve una linea que lo dice.
+    """
+    try:
+        r = resumen or {}
+        emb: dict = dict(EMBUDO)
+        emb.update(r.get("embudo") or {})
+        descartes = dict(r.get("descarte_motivo") or {})
+        duros = dict(r.get("hard_reject_motivo") or {})
+
+        def _n(clave: str) -> int:
+            try:
+                return int(emb.get(clave) or 0)
+            except (TypeError, ValueError):
+                return 0
+
+        filas: list[str] = ["=== Resumen del ciclo ==="]
+        filas.append(f"Descargadas de SAM.gov: {int(r.get('traidas') or 0)}")
+        filas.append(f"  ya vistas (cache): {_n('ya_vistos')}")
+        for clave, etiqueta in ETIQUETAS_EMBUDO:
+            if clave == "ya_vistos":
+                continue
+            n = _n(clave)
+            if n:
+                filas.append(f"  {etiqueta}: {n}")
+        if descartes:
+            filas.append("Descartadas por regla de filtro:")
+            for k, v in sorted(descartes.items(), key=lambda kv: -kv[1]):
+                filas.append(f"  {k}: {int(v)}")
+        filas.append(f"Pasaron el filtro: {int(r.get('puntuales') or 0)}")
+        filas.append(f"Pasaron a analisis LLM: {int(r.get('analizadas') or 0)}")
+        filas.append(f"Viables dictados por la IA: {int(r.get('viables') or 0)}")
+        n_duros = int(r.get("hard_reject") or 0)
+        if n_duros or duros:
+            filas.append(f"Descartadas por hard_reject: {n_duros}")
+            for k, v in sorted(duros.items(), key=lambda kv: -kv[1]):
+                filas.append(f"  {k}: {int(v)}")
+        filas.append(f"Alertas Telegram: {int(r.get('notificadas') or 0)}")
+        return "\n".join(filas)
+    except Exception as e:  # observabilidad: jamas puede tumbar el ciclo
+        return f"=== Resumen del ciclo ===\n(no disponible: {type(e).__name__})"
+
+
 def _traer_candidatos(dias: int) -> tuple[list[dict], int, int]:
     """
     Fase A: trae de la API y descarta con NAICS + titulo solamente.
@@ -466,6 +562,11 @@ def escanear(chat_id: str, dias: int | None = None, progreso=None) -> dict:
         # mezclarlos deja un barrido sin notificaciones indistinguible de
         # uno cuyo fallo fue el envio.
         "hard_reject": 0,
+        # Fase 15: el MISMO numero, desglosado por regla. Sin esto, el
+        # resumen decia "hard_reject: 7" y no cuales siete: con siete
+        # reglas distintas viviendo en hard_reject, un total solo dice que
+        # hubo bloqueos, no donde mirar.
+        "hard_reject_motivo": {},
         "errores": [],
         "detalle_puntajes": [],
         "descartes": [],
@@ -782,12 +883,14 @@ def escanear(chat_id: str, dias: int | None = None, progreso=None) -> dict:
         return not sin_cuota.is_set()
 
     def _analizar(opp: dict, desc: str, lugar: str,
-                  continuar=None, degradado: bool = False) -> dict:
+                  continuar=None, degradado: bool = False,
+                  puntos: int | None = None) -> dict:
         with throttle:
             r = gemini_analyzer.analizar(
                 opp, desc, lugar,
                 continuar=_continuar if continuar is None else continuar,
-                degradado=degradado)
+                degradado=degradado,
+                puntos=puntos)
             time.sleep(config.GEMINI_PAUSA_SEG)
             return r
 
@@ -805,7 +908,8 @@ def escanear(chat_id: str, dias: int | None = None, progreso=None) -> dict:
                 continue  # ya conto hoy
             futuros[pool.submit(_analizar, o, d,
                                 filters.lugar_de_entrega(o),
-                                continuar=_continuar, degradado=degradado)] = (p, o)
+                                continuar=_continuar, degradado=degradado,
+                                puntos=p)] = (p, o)
         resumen["analizadas"] = len(futuros)
 
         # El embudo tenia que poder explicar su propio cero. Antes esto era
@@ -952,10 +1056,18 @@ def escanear(chat_id: str, dias: int | None = None, progreso=None) -> dict:
     bloqueadas = len(viables) - len(notificables)
     if bloqueadas:
         resumen["hard_reject"] = bloqueadas
+        motivos_hr: dict[str, int] = {}
         for _p, _a in viables:
             _mot = str((_a or {}).get("hard_reject") or "").strip()
             if _mot:
                 _log(f"   [!] hard-reject: {_mot[:74]}")
+                # Se agrupa por REGLA y no por frase: el motivo trae
+                # cifras ("ganancia neta $1.200,00 por debajo de $8000"),
+                # y contar frases completas daria una entrada por aviso,
+                # que no explica nada. Ver _clave_hard_reject.
+                _k = _clave_hard_reject(_mot)
+                motivos_hr[_k] = motivos_hr.get(_k, 0) + 1
+        resumen["hard_reject_motivo"] = motivos_hr
 
     top = notificables[: config.MAX_NOTIFICACIONES]
     if len(notificables) > config.MAX_NOTIFICACIONES:
@@ -1080,6 +1192,13 @@ def escanear(chat_id: str, dias: int | None = None, progreso=None) -> dict:
         f"Aprobados por Gemini: {_z} "
         f"(conversion {_conv:.1f}%, notificados {resumen.get('notificadas', 0)})"
     )
+    # Resumen estadistico de fin de ciclo (Fase 15, requisito 4). Va
+    # DESPUES de la linea compacta de siempre: aquella sirve para ver de
+    # un vistazo si el ciclo rindio, y esta para saber POR QUE no lo hizo.
+    # Se guarda ademas en el resumen, para que quien lo consuma (main,
+    # /debug, un test) no tenga que reimprimirlo.
+    resumen["resumen_ciclo"] = resumen_ciclo(resumen)
+    print(resumen["resumen_ciclo"])
 
     return resumen
 

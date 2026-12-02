@@ -400,6 +400,72 @@ _RE_SPEC_COMERCIAL = re.compile(
 _RE_MARCA_O_EQUAL = re.compile(
     r"\b(?:brand[\s-]*name\s+or\s+equal|or\s+equal|or\s+an\s+equal)\b", re.I)
 
+# --- Arquetipo de negocio (Fase 15, requisito 2) --------------------------
+#
+# Que tipo de NEGOCIO es el aviso, no si es comercial (eso ya lo dicen las
+# senales de arriba). La pregunta es otra: ¿la obligacion principal es
+# COMPRAR BIENES FISICOS nuevos al fabricante o distribuidor y entregarlos
+# en EE.UU., o es prestar un servicio?
+#
+# Los que estan aqui son los arquetipos de alto valor + entrega simple que
+# Kyomoto quiere encabezar: COTS / FAR Part 12, equipos industriales,
+# maquinaria agraria y utilitaria, instrumentacion cientifica, equipos
+# medicos, energia y generadores, vehiculos y remolques comerciales, y
+# equipamiento especializado.
+#
+# Van como PARES (etiqueta, regex) para que el motivo diga CUAL arquetipo
+# coincide, que es lo que hace util el log de /debug. Se busca con limite
+# de palabra en los dos lados: sin el de la izquierda "COTS" casaria dentro
+# de cualquier palabra que lo contenga.
+#
+# Es un BONO y no un veto, como todo lo que entra por bonos_comerciales:
+# no puede revocar ninguno de los vetos de filters.puntuar, que devuelven
+# antes de llegar aqui.
+_ARQUETIPOS: tuple[tuple[str, re.Pattern], ...] = (
+    ("FAR Part 12 / commercial item",
+     re.compile(r"\bfar\s+part\s*12\b|\bcommercial\s+items?\b", re.I)),
+    ("COTS",
+     re.compile(r"\bcots\b|\bcommercial\s+off[-\s]the[-\s]shelf\b", re.I)),
+    ("equipo industrial",
+     re.compile(r"\b(?:industrial|heavy)\s+(?:equipment|machinery|supply|"
+                r"supplies)\b|\bindustrial\s+plant\b", re.I)),
+    ("maquinaria agraria o utilitaria",
+     re.compile(r"\b(?:agricultural|farm)\s+(?:machinery|equipment|tractor)\b"
+                r"|\btractor\b|\butility\s+vehicle\b|\butv\b|\batv\b", re.I)),
+    ("instrumentacion cientifica",
+     re.compile(r"\blaborator(?:y|ies)\s+(?:equipment|instrument|supply|"
+                r"supplies)\b|\bscientific\s+(?:equipment|instrument)\b", re.I)),
+    ("equipo medico",
+     re.compile(r"\b(?:medical|hospital|surgical)\s+(?:equipment|device|"
+                r"devices|supplies)\b", re.I)),
+    ("energia o generadores",
+     re.compile(r"\bgenerators?\b|\bpower\s+(?:generation|generation\s+set|"
+                r"supply)\b|\bsolar\s+panels?\b|\btransfer\s+switch\b", re.I)),
+    ("vehiculo o remolque comercial",
+     re.compile(r"\btrailers?\b|\bsemi[-\s]?trucks?\b|\bcommercial\s+vehicles?\b"
+                r"|\bflatbed\b", re.I)),
+    ("equipamiento especializado",
+     re.compile(r"\bspecialized\s+equipment\b|\bturnkey\s+(?:system|systems|"
+                r"equipment)\b|\bpurpose[-\s]built\b", re.I)),
+)
+
+
+def arquetipo_comercial(texto: str) -> tuple[int, list[str]]:
+    """
+    (puntos, motivos) por ser el arquetipo de negocio que Kyomoto busca.
+
+    Devuelve el PRIMER arquetipo que coincide, no todos: cuatro motivos
+    distintos para el mismo aviso no explican nada mas que uno, y en el log
+    de /debug lo que interesa es la categoria, no el listado.
+    """
+    if not texto or not texto.strip():
+        return 0, []
+    for etiqueta, patron in _ARQUETIPOS:
+        if patron.search(texto):
+            w = config.BONO_ARQUETIPO
+            return w, [f"arquetipo de suministro: {etiqueta} (+{w})"]
+    return 0, []
+
 
 def bonos_comerciales(texto: str) -> tuple[int, list[str]]:
     """
@@ -450,6 +516,14 @@ def bonos_comerciales(texto: str) -> tuple[int, list[str]]:
         w = config.BONO_CODIGO_IDENTIFICADO
         puntos += w
         motivos.append(f"{codigo} identificado (+{w}): cotizable sin preguntas")
+
+    # --- Arquetipo de negocio (Fase 15, requisito 2) ---
+    # Va al final, con las demas senales, y por lo mismo que ellas: suma y
+    # jamas revoca un veto.
+    w_arq, motivos_arq = arquetipo_comercial(texto)
+    if w_arq:
+        puntos += w_arq
+        motivos.extend(motivos_arq)
 
     return puntos, motivos
 

@@ -301,7 +301,8 @@ def _bajar(candidatos):
     }
 
 
-def _analizar(opp, desc, lugar, continuar=None, degradado=False):
+# Fase 15: `puntos` se anadio a gemini_analyzer.analizar.
+def _analizar(opp, desc, lugar, continuar=None, degradado=False, puntos=None):
     return {
         "notice_id": opp["noticeId"],
         "viable": True,

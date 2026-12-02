@@ -145,9 +145,22 @@ check("Margen bruto ~17.2%", abs(a["margen_bruto_porcentaje"] - 17.24) < 0.1,
       f"-> {a['margen_bruto_porcentaje']}")
 check("Factoring = 3.5% de 72,500 = 2,537.50",
       abs(a["costo_factoring_usd"] - 2537.5) < 0.01, f"-> {a['costo_factoring_usd']}")
-check("Ganancia neta = 12,500 - 2,537.50 = 9,962.50",
-      abs(a["ganancia_neta_usd"] - 9962.5) < 0.01, f"-> {a['ganancia_neta_usd']}")
-check("Margen neto ~13.7%", abs(a["margen_neto_porcentaje"] - 13.74) < 0.1,
+# --- Fase 15, requisito 3: el flete entra en la cuenta ---
+#
+# La neta ya no es `bruta - factoring`, es `bruta - factoring - flete`.
+# Los tres numeros de abajo se recalculan desde la configuracion en vez de
+# escribirse a mano, para que si el operador cambia FLETE_PCT este test
+# deje de cuadrar por una razon legible y no por una constante olvidada.
+_flete = 72500 * config.FLETE_PCT * a.get("multiplicador_flete", 1.0)
+check(f"Flete = {config.FLETE_PCT * 100:.1f}% de 72,500 = {_flete:,.2f}",
+      abs((a.get("costo_flete_usd") or 0.0) - _flete) < 0.01,
+      f"-> {a.get('costo_flete_usd')}")
+_neta_esperada = 12500 - 2537.5 - _flete
+check(f"Ganancia neta = 12,500 - 2,537.50 - flete = {_neta_esperada:,.2f}",
+      abs(a["ganancia_neta_usd"] - _neta_esperada) < 0.01,
+      f"-> {a['ganancia_neta_usd']}")
+check(f"Margen neto ~{_neta_esperada / 72500 * 100:.1f}%",
+      abs(a["margen_neto_porcentaje"] - _neta_esperada / 72500 * 100) < 0.1,
       f"-> {a['margen_neto_porcentaje']}")
 check("Margen neto supera el minimo, es ofertable",
       a["margen_neto_porcentaje"] >= config.MARGEN_NETO_MIN * 100,
@@ -243,8 +256,9 @@ print("   Y la cuenta sigue cuadrando (aunque no se imprima entera):")
 check("  Oferta - costo = ganancia bruta",
       abs(a["precio_oferta_sugerido_usd"] - a["costo_total_usd"]
           - a["ganancia_total_usd"]) < 0.01)
-check("  Bruta - factoring = neta",
+check("  Bruta - factoring - flete = neta",
       abs(a["ganancia_total_usd"] - a["costo_factoring_usd"]
+          - (a.get("costo_flete_usd") or 0.0)
           - a["ganancia_neta_usd"]) < 0.01)
 check("  El factoring es el 3.5% del PRECIO OFERTADO",
       abs(a["precio_oferta_sugerido_usd"] * 0.035 - a["costo_factoring_usd"]) < 0.01)

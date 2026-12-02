@@ -357,6 +357,43 @@ HARD_REJECT_MIN_DIAS = _int("HARD_REJECT_MIN_DIAS", 5)
 # operacion de 8.000 bruta son ~7.700 netas, o sea que no llega.
 HARD_REJECT_MIN_GANANCIA = _int("HARD_REJECT_MIN_GANANCIA", 8000)
 
+# --- Coste de flete / entrega (Fase 15, requisito 3) ---
+#
+# La cuenta hasta aqui era `bruta - factoring`, y la bruta ya descuenta el
+# EQUIPO (es oferta menos costo). Lo que faltaba era el TRASLADO: nadie
+# entrega gratis, y en una operacion al 15% de margen bruto un 1,5% de
+# flete son diez puntos de la ganancia.
+#
+# Porcentaje sobre el PRECIO OFERTADO, igual que el factoring, y con el
+# mismo criterio: se lee en el momento de calcular, no al importar.
+#
+# El valor por defecto (1,5%) es el maximo que deja el ejemplo canonico de
+# 50 laptops de test_economia por encima del piso de margen neto (12%).
+# Subirlo sin mirar ese caso pone la ficha de referencia por debajo del
+# propio filtro de Kyomoto. Es configurable por entorno FLETE_PCT.
+FLETE_PCT = _float("FLETE_PCT", 0.015)
+# Multiplicador para entregas fuera del CONUS continental: Alaska, Hawaii,
+# Puerto Rico, Guam, Islas Vírgenes, Samoa Americana, Marianas, o cualquier
+# punto de entrega cuyo pais no sea USA. El mismo 1,5% no cubre un envio a
+# Honolulu que un envio a Albuquerque.
+FLETE_MULTIPLICADOR_TERRITORIO = _float("FLETE_MULTIPLICADOR_TERRITORIO", 2.0)
+
+# --- Presupuesto no publicado (Fase 15, requisito 3) ---
+#
+# Muchas licitaciones civiles (DOE, USDA, DOI, VA...) se publican SIN monto
+# estimado. Sin monto no hay `valor_contrato_usd`, sin valor no hay
+# `ganancia_neta_usd`, y hard_reject falla cerrado con "sin ganancia neta
+# verificable": el aviso moria igual, solo que sin explicar que la razon
+# era que el gobierno no publico el presupuesto.
+#
+# Esta es la salida a esa situacion, y NO es un bypass del umbral de
+# 8.000 dolares: es un umbral DISTINTO sobre el puntaje COMERCIAL. Un aviso
+# sin presupuesto solo pasa si su senal comercial es tan clara que merece
+# una cotizacion, y aun asi sale marcado como "Presupuesto no publicado -
+# Evaluar cotizacion". Si el puntaje es flojo, se bloquea, que es lo que
+# toca: sin cifras y sin senales no hay nada que ofertar.
+PUNTAJE_MINIMO_SIN_PRESUPUESTO = _int("PUNTAJE_MINIMO_SIN_PRESUPUESTO", 12)
+
 # --- Senales comerciales de viabilidad (Fase 14) ---
 #
 # El hard_reject decide si SALE; esto decide CUANTA PRIORIDAD tiene entre
@@ -377,6 +414,14 @@ BONO_ESPEC_COMERCIAL = _int("BONO_ESPEC_COMERCIAL", 3)
 # y cotizar "repuestos varios": con codigo el mayorista responde precio,
 # sin el solo responde preguntas.
 BONO_CODIGO_IDENTIFICADO = _int("BONO_CODIGO_IDENTIFICADO", 3)
+# Arquetipo de negocio (Fase 15): suministro de BIENES FISICOS comerciales
+# cuya obligacion principal es comprar nuevo al fabricante/distribuidor y
+# entregar en EE.UU. FAR Part 12, COTS, equipos industriales, maquinaria
+# agraria/utilitaria, instrumentacion cientifica, equipos medicos,
+# energia/generadores, vehiculos y remolques comerciales, equipamiento
+# especializado. Suma, no veta, y va junto a las demas senales al final
+# de filters.puntuar por la misma razon que ellas.
+BONO_ARQUETIPO = _int("BONO_ARQUETIPO", 4)
 
 # --- Prioridad de notificacion (Fase 14) ---
 #
@@ -577,16 +622,50 @@ PORT = _int("PORT", 10000)
 # el ahorro de peticiones compensa que aparezcan menos, se queda en "o,a".
 # Es una linea, no un deshacer commit.
 #
-# Los codigos de SAM.gov, por si hace falta combinarlos:
-#   o = Solicitation                     a = Award Notice
-#   k = Cancelled solicitation           b = Combined synopsis award
-#   c = Combined synopsis (other)        g = Notice of intent to award
-#   i = Industry                         p = Pre-solicitation
-#   u = Sources Sought
-# Los tres "combined" que pide el requerimiento son k, b y c, que se piden
-# juntos como "k,b,c". Ojo: hoy no entran, y no se anaden porque cambian lo
-# que el bot ve. Se dejan aqui anotados para cuando se decida medido.
-PTYPE_SAM = "o,a"
+# Los codigos de SAM.gov, por si hace falta combinarlos. Tabla oficial de
+# GSA (open.gsa.gov/api/opportunities-api, "Notice Types"), verificada el
+# 02-dic-2026 contra la documentacion del proveedor:
+#
+#   o = Solicitation                  p = Presolicitation
+#   k = Combined Synopsis/Solicitation r = Sources Sought
+#   s = Special Notice                g = Sale of Surplus Property
+#   i = Consolidate/(Substantially) Bundle
+#   a = Award Notice                  u = Justification and Authorization
+#
+# OJO, porque el comentario que estaba aqui estaba EQUIVOCADO y decia
+# "k = Cancelled solicitation", "c = Combined synopsis". k es exactamente
+# lo contrario de cancelado: es la Combined Synopsis/Solicitation, que ES
+# ofertable. Siguiendo el error se dejaba FUERA el tipo k y se traia `a`
+# (Award Notice), que es un contrato ya adjudicado y por tanto NO
+# ofertable. Se corrige a "o,k": lo que se puede presentar, sin awards.
+PTYPE_SAM = "o,k"
+
+# --- Set-aside pedido EN LA CONSULTA (Fase 15, requisito 1) ---
+#
+# Ademas del filtro de set-aside que ya aplican filters.puntuar y
+# hard_reject (que corren DESPUES de descargar), esto acota la bajada a los
+# avisos con reserva para pequena empresa: SBA = Total Small Business
+# Set-Aside (FAR 19.5) y SBP = Partial Small Business Set-Aside (FAR 19.5),
+# los dos codigos oficiales de GSA para "Set-aside para Small Business (y
+# Total Small Business)".
+#
+# POR QUE NO ESTABA, Y QUE RIESGO TIENE AHORA
+#
+# El parametro NO esta en la spec publicada de /opportunities/v2/search que
+# kyomoto pudo verificar (la clave viva no esta disponible en este entorno),
+# asi que hay dos formas de fallar y las dos estan cubiertas:
+#
+#   1. El parametro se ignora (lo normal en una API REST ante un nombre
+#      desconocido): se comporta como hoy. Sin danio.
+#   2. El parametro existe pero los valores no valen y devuelve 0: ahi
+#      entra la sonda de sam_api._bloque, que pide el mismo bloque SIN el
+#      parametro, y si el control trae avisos y el filtrado no, desactiva el
+#      parametro para el resto del proceso y escribe un error gordo en el
+#      log. Nunca puede quedarse el bot ciego por esto.
+#
+# Se pasa CRUDO: lo que el operador escriba va tal cual al query string.
+# Para apagarlo: SAM_SET_ASIDE_QRY="" (vacio = no se envia el parametro).
+SAM_SET_ASIDE_QRY = os.getenv("SAM_SET_ASIDE_QRY", "SBA,SBP").strip()
 
 # --- Indice PSC comercial Tier-1 (12-oct-2026) ---------------------------
 #

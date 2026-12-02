@@ -1101,12 +1101,46 @@ def _bloqueo_duro(opp: dict, descripcion: str, a: dict) -> str:
     return hard_reject.motivo_bloqueo(a, "\n".join(partes))
 
 
+def _multiplicador_flete(lugar) -> float:
+    """
+    1.0 para entrega en el CONUS, `FLETE_MULTIPLICADOR_TERRITORIO` para
+    Alaska, Hawaii y los territorios.
+
+    Se mira el LUGAR DE ENTREGA, no el pais del aviso: la pregunta es
+    cuanto cuesta mover la caja hasta donde la piden, y esa es una
+    direccion, no una nacionalidad. Un aviso que se entrega en Honolulu
+    cuesta el doble de mover que el mismo aviso entregado en Albuquerque,
+    aunque los dos sean de una agencia estadounidense.
+
+    Un lugar vacio o ilegible devuelve 1.0: sin destino no hay motivo para
+    castigar, y el porcentaje base ya esta aplicado.
+    """
+    texto = str(lugar or "")
+    if not texto.strip():
+        return 1.0
+    try:
+        segmentos = [s.strip().upper() for s in re.split(r"[/,;|\n]+", texto)]
+        # Codigos de dos letras como segmento propio ("Honolulu / HI / USA").
+        # Se exige ser un segmento entero: "AK" suelto dentro de un numero
+        # de parte no es Alaska.
+        if any(s in ("AK", "HI", "PR", "GU", "VI", "AS", "MP") for s in segmentos):
+            return config.FLETE_MULTIPLICADOR_TERRITORIO
+        plano = re.sub(r"\s+", " ", re.sub(r"[^A-Z0-9 ]+", " ", texto.upper()))
+        if re.search(r"\b(?:ALASKA|HAWAII|PUERTO RICO|GUAM|VIRGIN ISLANDS?"
+                     r"|AMERICAN SAMOA|NORTHERN MARIANA)\b", plano):
+            return config.FLETE_MULTIPLICADOR_TERRITORIO
+    except Exception:
+        return 1.0
+    return 1.0
+
+
 def analizar(
     opp: dict,
     descripcion: str,
     lugar: str = "",
     continuar=None,
     degradado: bool = False,
+    puntos: int | None = None,
 ) -> dict:
     """
     Devuelve el analisis ya normalizado.
@@ -1122,6 +1156,15 @@ def analizar(
     Fallback: la descripcion oficial no pudo descargarse y se evaluo con los
     metadatos del aviso. Las cifras financieras que salgan de ahi son de una
     fuente degradada, no de la licitacion.
+
+    `puntos` es el puntaje que filters.puntuar dio al aviso ANTES de llamar
+    a la IA (Fase 15, requisito 3). No se recalcula aqui: se pasa ya
+    calculado porque el escaner lo tiene y volver a puntuarlo dentro daria
+    dos cuentas distintas para el mismo aviso. Se guarda en
+    `a["puntaje_comercial"]` y es con lo que hard_reject decide si un
+    aviso SIN presupuesto publicado merece salir. Opcional: sin el, los
+    avisos sin monto siguen bloqueados por fallo cerrado, que es el
+    comportamiento de siempre.
     """
     # La llamada sale por gemini_conn. Aqui no queda politica de reintentos: ni
     # backoff, ni cambio de modelo, ni el reintento sin thinking_budget. Vive ahi
@@ -1291,6 +1334,23 @@ def analizar(
     # Se desconfia de los totales: si vienen mal, la ficha ensena al cliente
     # una economia que no existe. Con cantidad y precio unitario se rehace
     # toda la cuenta, que es ademas la que el usuario revisa.
+    #
+    # --- Flete / entrega (Fase 15, requisito 3) ---
+    # Se calcula ANTES de las dos ramas porque las dos lo necesitan, y con
+    # la misma base que el factoring: el precio ofertado. Si no hay valor
+    # no hay flete que descontar, y entonces la cuenta queda exactamente
+    # como antes -sin valor no hay nada que restar, que es ademas lo que
+    # dispara la rama de presupuesto no publicado mas abajo.
+    _lugar_flete = str(datos.get("lugar_entrega") or lugar or "")
+    _mult_flete = _multiplicador_flete(_lugar_flete)
+    flete = (valor * config.FLETE_PCT * _mult_flete) if valor else None
+    if flete:
+        log.info(
+            "Flete estimado para %s: %.2f%% sobre %.2f = %.2f (x%s por destino)",
+            str(opp.get("noticeId"))[:8], config.FLETE_PCT * 100, valor, flete,
+            _mult_flete,
+        )
+
     if cantidad and cantidad > 0 and pu_costo and pu_oferta:
         if not valor:
             valor = pu_oferta * cantidad
@@ -1299,7 +1359,10 @@ def analizar(
         ganancia_total = ganancia_unidad * cantidad
         margen_bruto = (ganancia_total / valor * 100) if valor else None
         factoring = valor * config.FACTORING_PCT if valor else None
-        ganancia_neta = (ganancia_total - factoring) if factoring is not None else None
+        # En esta rama `valor` siempre acaba siendo positivo, asi que
+        # factoring y flete llegan juntos o ninguno de los dos.
+        ganancia_neta = ((ganancia_total - factoring - flete)
+                         if factoring is not None else None)
         margen_neto = (ganancia_neta / valor * 100) if valor and ganancia_neta is not None else None
     else:
         # Sin unidades no se puede hacer la cuenta por unidad: se usa lo que
@@ -1316,7 +1379,11 @@ def analizar(
         # encima encabezaba la lista. Se descuenta aqui con el mismo
         # criterio que la rama de arriba.
         if ganancia_total is not None and factoring is not None:
-            ganancia_neta = ganancia_total - factoring
+            # Fase 15: el flete entra en la misma linea. Sin valor no hay
+            # flete (`flete` es None) y se resta 0, que es lo que toca: lo
+            # que no se puede calcular no se inventa, y el umbral de
+            # hard_reject sigue pidiendo la neta completa igual que antes.
+            ganancia_neta = ganancia_total - factoring - (flete or 0.0)
         else:
             ganancia_neta = None
         if valor and ganancia_neta is not None:
@@ -1329,6 +1396,33 @@ def analizar(
             # como unica referencia, y por eso esta estimacion sale marcada
             # de baja certeza mas abajo.
             margen_neto = _num(datos.get("margen_neto_porcentaje"))
+
+    # --- Presupuesto publicado o no (Fase 15, requisito 3) ---
+    #
+    # La pregunta es "¿el GOBIERNO puso monto en el aviso?", no "¿pudimos
+    # calcular una ganancia?". Son cosas distintas y de eso depende el
+    # motivo que hard_reject devuelve: si el monto esta publicado y no se
+    # pudo calcular, el fallo es de estimacion y se bloquea; si el monto no
+    # esta publicado, no hay nada que calcular y manda el puntaje comercial.
+    #
+    # Se miran las TRES fuentes que pueden traerlo, y basta una: el texto
+    # de la descripcion, el campo `value` del search, y la propia estimacion
+    # de la IA. Si ninguna dice nada, es que no lo publicaron.
+    # Cualquier excepcion deja `True`, que es el fallo cerrado de siempre:
+    # sin dato no se afirma que el presupuesto falta.
+    presupuesto_publicado = True
+    try:
+        _monto_publicado, _ = filters.valor_declarado(str(descripcion or ""))
+        presupuesto_publicado = _monto_publicado is not None
+        if not presupuesto_publicado:
+            try:
+                _v_opp = float(str((opp or {}).get("value") or 0) or 0)
+            except (TypeError, ValueError):
+                _v_opp = 0.0
+            presupuesto_publicado = _v_opp > 0
+    except Exception as e:
+        log.info("presupuesto: no se pudo determinar si esta publicado (%s)", e)
+        presupuesto_publicado = True
 
     # El precio de oferta final, tal y como sale en la ficha, y la frase de
     # estrategia calculada con el. Se hacen aqui y no en la linea del return
@@ -1425,6 +1519,19 @@ def analizar(
         "costo_factoring_usd": factoring,
         "ganancia_neta_usd": ganancia_neta,
         "margen_neto_porcentaje": margen_neto,
+        # --- Fase 15: flete, presupuesto publicado y puntaje comercial ---
+        # Los tres viajan en el analisis por la misma razon que los
+        # escenarios y el diagnostico: son datos con los que se DECIDE
+        # (hard_reject) y con los que se EXPLICA (Telegram), y no pueden
+        # depender de que alguien los vuelva a montar desde fuera.
+        "costo_flete_usd": flete,
+        "multiplicador_flete": _mult_flete,
+        "presupuesto_publicado": bool(presupuesto_publicado),
+        "nota_presupuesto": ("" if presupuesto_publicado else
+                             "Presupuesto no publicado — Evaluar cotización"),
+        # None (y no 0) cuando el escaner no paso el puntaje: un 0 seria
+        # decir "puntaje cero", que es una afirmacion y no una ausencia.
+        "puntaje_comercial": (None if puntos is None else int(puntos)),
         "precio_oferta_sugerido_usd": oferta_final,
         # --- Fase 14: certeza de la estimacion ---
         # Va en el analisis por la misma razon que los escenarios y el

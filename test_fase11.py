@@ -288,7 +288,10 @@ def _barrer(dias=None, ptype="o,a", stats=None, indice_psc=False):
     return (_aviso(i) for i in range(30))
 
 
-def _analizar_bueno(opp, desc, lugar, continuar=None, degradado=False):
+# Fase 15: `puntos` se anadio a gemini_analyzer.analizar; el doble tiene
+# que aceptarlo o el escaner revienta con TypeError en cada aviso.
+def _analizar_bueno(opp, desc, lugar, continuar=None, degradado=False,
+                    puntos=None):
     LLAMADAS_GEMINI.append(opp["noticeId"])
     return {
         "notice_id": opp["noticeId"],
@@ -301,7 +304,8 @@ def _analizar_bueno(opp, desc, lugar, continuar=None, degradado=False):
     }
 
 
-def _analizar_roto(opp, desc, lugar, continuar=None, degradado=False):
+def _analizar_roto(opp, desc, lugar, continuar=None, degradado=False,
+                   puntos=None):
     LLAMADAS_GEMINI.append(opp["noticeId"])
     raise gemini_analyzer.GeminiError("503: modelo saturado")
 

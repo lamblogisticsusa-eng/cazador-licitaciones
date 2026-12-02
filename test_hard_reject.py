@@ -558,13 +558,29 @@ def test_el_indice_sigue_cubriendo_familias_civiles():
         sorted(grupos)
 
 
-def test_la_consulta_no_restringe_set_aside_ni_agencia(monkeypatch):
+def test_la_consulta_no_restringe_agencia_naics_ni_psc(monkeypatch):
     """
-    Si la consulta filtrara por set-aside o por agencia, los avisos
-    comerciales con Small Business Set-aside se caerian ANTES de llegar
-    al pipeline. Se comprueba en los parametros reales que salen.
+    La consulta NO puede acotarse por agencia, NAICS ni PSC: esos filtros
+    viven en el pipeline (filters.puntuar), y meterlos en el query string
+    haria que un aviso se cayera ANTES de que nadie lo puntuara, sin que
+    aparezca en ningun embudo.
+
+    CAMBIO DE LA FASE 15: antes este test tambien prohibia `setAside`, y
+    esa parte se retira a proposito. El requerimiento pide acotar la bajada
+    a los Small Business Set-aside (SBA/SBP), y hacerlo EN LA CONSULTA es
+    lo que ahorra la llamada a Gemini: el filtro de set-aside de
+    filters.puntuar corre despues de descargar, o sea que sin esto el
+    aviso sin reserva ya se bajo, ya se pago y solo luego se descarta.
+
+    Lo que SI sigue prohibido aqui es lo de siempre, y es lo que este
+    test protege de verdad: agency, naics y psc. El comportamiento del
+    set-aside se comprueba en el test de al lado.
     """
     capturadas: list[dict] = []
+    # La sonda del set-aside deja estado en el modulo la primera vez que
+    # ve un bloque vacio; se fuerza a None para que el resultado del test
+    # no dependa de en que orden se ejecute.
+    monkeypatch.setattr(sam_api, "_SET_ASIDE_OK", None)
 
     class _R:
         status_code = 200
@@ -580,10 +596,111 @@ def test_la_consulta_no_restringe_set_aside_ni_agencia(monkeypatch):
     list(sam_api.barrer(dias=6, indice_psc=True))
 
     assert capturadas, "no se hizo ninguna peticion"
-    prohibidas = {"setaside", "set_aside", "agency", "naics", "psc"}
+    prohibidas = {"agency", "naics", "psc"}
     for p in capturadas:
         tocadas = sorted(k for k in p if k.lower() in prohibidas)
         assert not tocadas, f"la consulta restringe {tocadas}: {sorted(p)}"
+
+
+def test_la_consulta_pide_set_aside_de_pequena_empresa(monkeypatch):
+    """El acotado por set-aside va EN LA CONSULTA, con los codigos oficiales.
+
+    SBA = Total Small Business Set-Aside (FAR 19.5) y SBP = Partial Small
+    Business Set-Aside (FAR 19.5): los dos codigos de GSA para "Set-aside
+    para Small Business (y Total Small Business)".
+    """
+    capturadas: list[dict] = []
+    monkeypatch.setattr(sam_api, "_SET_ASIDE_OK", None)
+    monkeypatch.setattr(sam_api.config, "SAM_SET_ASIDE_QRY", "SBA,SBP")
+
+    class _R:
+        status_code = 200
+
+        def json(self):
+            return {"totalRecords": 3, "opportunitiesData": [{}, {}, {}]}
+
+    def _get_falso(params, reintentos=None):
+        capturadas.append(dict(params))
+        return _R()
+
+    monkeypatch.setattr(sam_api, "_get", _get_falso)
+    list(sam_api.barrer(dias=6, indice_psc=True))
+
+    assert capturadas, "no se hizo ninguna peticion"
+    con_set_aside = [p for p in capturadas if "setAside" in p]
+    assert con_set_aside, f"la consulta no pide set-aside: {sorted(capturadas[0])}"
+    for p in con_set_aside:
+        assert p["setAside"] == "SBA,SBP"
+
+
+def test_sin_set_aside_configurado_no_se_envia_el_parametro(monkeypatch):
+    """`SAM_SET_ASIDE_QRY=""` deja la consulta exactamente como siempre.
+
+    Es la palanca de apagado, y tiene que ser real: si el operador la
+    pone vacia, no puede quedar ningun parametro colgando en el query
+    string, porque nadie sabria por que la consulta cambio de comportamiento.
+    """
+    capturadas: list[dict] = []
+    monkeypatch.setattr(sam_api, "_SET_ASIDE_OK", None)
+    monkeypatch.setattr(sam_api.config, "SAM_SET_ASIDE_QRY", "")
+
+    class _R:
+        status_code = 200
+
+        def json(self):
+            return {"totalRecords": 1, "opportunitiesData": [{}]}
+
+    def _get_falso(params, reintentos=None):
+        capturadas.append(dict(params))
+        return _R()
+
+    monkeypatch.setattr(sam_api, "_get", _get_falso)
+    list(sam_api.barrer(dias=6, indice_psc=True))
+
+    assert capturadas, "no se hizo ninguna peticion"
+    assert all("setAside" not in p for p in capturadas), sorted(capturadas[0])
+
+
+def test_la_sonda_apaga_el_set_aside_si_filtra_a_cero(monkeypatch):
+    """EL RIESGO REAL: un parametro mal escrito devuelve 0 avisos sin error.
+
+    Si el bloque filtrado sale vacio y el mismo bloque SIN el parametro
+    trae avisos, el set-aside se desactiva y se avisa con log.error. Sin
+    esto, un nombre de parametro equivocado dejaria el bot ciego y todos
+    los barridos dirian "sin oportunidades" sin nunca decir por que.
+    """
+    monkeypatch.setattr(sam_api, "_SET_ASIDE_OK", None)
+    monkeypatch.setattr(sam_api.config, "SAM_SET_ASIDE_QRY", "CODIGO_QUE_NO_EXISTE")
+    llamadas: list[dict] = []
+
+    class _R:
+        status_code = 200
+
+        def __init__(self, datos):
+            self._datos = datos
+
+        def json(self):
+            return self._datos
+
+    def _get_falso(params, reintentos=None):
+        llamadas.append(dict(params))
+        if "setAside" in params:
+            return _R({"totalRecords": 0, "opportunitiesData": []})
+        return _R({"totalRecords": 7, "opportunitiesData": [{}] * 7})
+
+    monkeypatch.setattr(sam_api, "_get", _get_falso)
+    lote, total = sam_api._bloque(
+        datetime(2026, 1, 1), datetime(2026, 1, 4), "o")
+
+    assert sam_api._SET_ASIDE_OK is False, "la sonda no desactivo el parametro"
+    assert total == 7 and len(lote) == 7, (total, len(lote))
+    assert len(llamadas) == 2, "el control se pidio una sola vez"
+    assert "setAside" in llamadas[0] and "setAside" not in llamadas[1]
+
+    # Y a partir de ahi ya no se vuelve a enviar.
+    llamadas.clear()
+    list(sam_api.barrer(dias=6, indice_psc=True))
+    assert all("setAside" not in p for p in llamadas), sorted(llamadas[0])
 
 
 def test_el_filtro_de_acceso_deja_pasar_la_reserva_de_pequena_empresa():
