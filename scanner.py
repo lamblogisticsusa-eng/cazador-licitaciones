@@ -14,6 +14,7 @@ import complejidad
 import config
 import filters
 import gemini_analyzer
+import gemini_conn
 import prioridad
 import quota
 import sam_api
@@ -530,6 +531,96 @@ def filtrar_notificables(viables: list) -> list:
     return [item for item in viables if _pasa_el_bloqueo(item)]
 
 
+# ------------------------------------------------- CAUSA DEL FALLO DE IA
+#
+# Fase 16. El escaner cortaba el lote con "Google corto la cuota a mitad del
+# barrido" cuando la cuota no estaba agotada: la decision se tomaba buscando
+# la subcadena "429" en el mensaje de usuario, y ese mensaje imprimia
+# "Sin cuota (429): ninguno" aunque no hubiera ni un solo 429. En el corte
+# real del 3-dec-2026 el desglose mezclaba 400/404 de modelos que no
+# existen, 503 de saturacion y 429 de ritmo, con 17 de 120 llamadas gastadas.
+#
+# Aqui la causa viene de la evidencia (gemini_conn), no del texto.
+
+# El orden en que se cuentan: primero lo que corta el barrido, luego lo que
+# solo merece un aviso. Es el mismo criterio que gemini_conn.causas_de_eventos.
+_ORDEN_CAUSAS = (
+    gemini_conn.CAUSA_CUOTA_DIARIA,
+    gemini_conn.CAUSA_SATURACION,
+    gemini_conn.CAUSA_RITMO,
+    gemini_conn.CAUSA_MODELOS_INVALIDOS,
+    gemini_conn.CAUSA_CREDENCIAL,
+    gemini_conn.CAUSA_CORTOCIRCUITO,
+    gemini_conn.CAUSA_DESCONOCIDA,
+)
+
+# Como se lee cada causa DETRAS de un conteo: "3 por saturacion temporal
+# (503)". El texto va aqui y no en gemini_conn.ETIQUETA_CAUSA porque esa
+# etiqueta esta pensada para una causa sola y en singular, y aqui siempre
+# lleva delante un numero.
+_ETIQUETA_CONTADA = {
+    gemini_conn.CAUSA_CUOTA_DIARIA: "por cuota diaria (429)",
+    gemini_conn.CAUSA_RITMO: "por limite de ritmo (429 transitorio)",
+    gemini_conn.CAUSA_SATURACION: "por saturacion temporal (503)",
+    gemini_conn.CAUSA_MODELOS_INVALIDOS: "por modelo incompatible (400/404)",
+    gemini_conn.CAUSA_CREDENCIAL: "por credencial rechazada (401)",
+    gemini_conn.CAUSA_CORTOCIRCUITO: "por cortacircuito",
+    gemini_conn.CAUSA_DESCONOCIDA: "sin clasificar",
+}
+
+
+def causas_de_fallo(err) -> list[str]:
+    """
+    Las causas que la excepcion ya trae decididas.
+
+    GeminiError las lleva desde la Fase 16. Si no las trae (un error de otra
+    naturaleza, o una excepcion de otra capa), se devuelve una lista vacia:
+    ante la duda el escaner NO corta. Un corte indebido cuesta analisis del
+    dia; no cortar cuesta unos reintentos.
+    """
+    causas = getattr(err, "causas", None)
+    if not causas:
+        unica = getattr(err, "causa", None)
+        causas = [unica] if unica else []
+    return [c for c in causas if c]
+
+
+def texto_de_causas(causas: dict, descartados=None) -> str:
+    """
+    Una frase con el desglose: "3 por saturacion temporal (503); 1 por
+    modelo incompatible (400/404); descartados: gemini-3.6-flash-lite".
+
+    Los modelos descartados se listan aparte y con sus nombres, porque son
+    los que el usuario tiene que poder identificar para decidir si los saca
+    de la configuracion.
+    """
+    partes = []
+    for c in _ORDEN_CAUSAS:
+        n = int(causas.get(c) or 0)
+        if n > 0:
+            partes.append(f"{n} {_ETIQUETA_CONTADA.get(c, c)}")
+    if descartados:
+        partes.append("descartados: " + ", ".join(sorted(descartados)))
+    return "; ".join(partes) or "sin causa clasificada"
+
+
+def presupuesto_local() -> str:
+    """
+    "17/120 llamadas usadas hoy (103 libres)".
+
+    Va en el aviso de corte a proposito: el usuario vio "Google corto la
+    cuota" con el contador del dia casi entero y no habia forma de saber si
+    el problema era de Google o suyo. Con esta linea se ve de un vistazo que
+    el tope es de Google y no del presupuesto local.
+    """
+    try:
+        e = quota.estado()
+        return (f"{e.get('usadas', 0)}/{e.get('presupuesto', 0)} llamadas "
+                f"usadas hoy ({e.get('restantes', 0)} libres)")
+    except Exception:
+        return "presupuesto local no disponible"
+
+
 def escanear(chat_id: str, dias: int | None = None, progreso=None) -> dict:
     """
     Corrige un barrido completo. Never lanza: devuelve un resumen con
@@ -874,10 +965,19 @@ def escanear(chat_id: str, dias: int | None = None, progreso=None) -> dict:
     viables: list[tuple[int, dict]] = []
     throttle = threading.Semaphore(max(1, config.GEMINI_WORKERS))
     corto_por_cuota = False
-    # El cortacircuitos. Lo enciende el primer 429 y el resto del lote se
-    # detiene en el siguiente punto de control, en vez de que cada rama
-    # descubra por su cuenta lo mismo y duerma lo suyo.
+    # El cortacircuitos. Lo enciende SOLO un 429 de cuota diaria (ver mas
+    # abajo): el resto del lote se detiene en el siguiente punto de control,
+    # en vez de que cada rama descubra por su cuenta lo mismo y duerma lo suyo.
     sin_cuota = threading.Event()
+
+    # Fase 16: que fallo y POR QUE, contado por causa y no por el texto del
+    # mensaje. De aqui sale el desglose final, que antes decia "cuota
+    # agotada" con 503, 400/404 y 429 de ritmo mezclados y sin un solo 429
+    # diario.
+    causas_fallo: dict[str, int] = {}
+    # Modelos que este ciclo rechazo con 400/404: se resta el estado al
+    # empezar para que el reporte hable de ESTE barrido y no del proceso.
+    modelos_previos = gemini_conn.modelos_invalidos()
 
     def _continuar() -> bool:
         return not sin_cuota.is_set()
@@ -937,8 +1037,18 @@ def escanear(chat_id: str, dias: int | None = None, progreso=None) -> dict:
             except gemini_analyzer.GeminiError as e:
                 texto = str(e)
                 fallos_gemini.append(texto)
-                _log(f"   Gemini fallo en {nid[:8]}: {texto.splitlines()[0][:90]}")
-                if "429" in texto or "RESOURCE_EXHAUSTED" in texto:
+                causas = causas_de_fallo(e) or [gemini_conn.CAUSA_DESCONOCIDA]
+                for _c in causas:
+                    causas_fallo[_c] = causas_fallo.get(_c, 0) + 1
+                _log(f"   Gemini fallo en {nid[:8]} "
+                     f"[{', '.join(causas)}]: {texto.splitlines()[0][:90]}")
+                # SOLO el 429 de cuota DIARIA corta el lote. Buscar la
+                # subcadena "429" en el mensaje era el bug: el mensaje la
+                # llevaba aunque no hubiera ni un solo 429, asi que un 503 o
+                # seis modelos incompatibles acababan leyendose como cuota
+                # agotada y el resto del lote se abandonaba con mas de 100
+                # llamadas de presupuesto sin gastar.
+                if gemini_conn.CAUSA_CUOTA_DIARIA in causas:
                     corto_por_cuota = True
                     # Enciende el cortacircuitos: los hilos que aun quedan se
                     # paran en su siguiente punto de control, sin gastar cuota
@@ -982,16 +1092,28 @@ def escanear(chat_id: str, dias: int | None = None, progreso=None) -> dict:
             viables.append((puntos, a))
             resumen["viables"] += 1
 
-    # Si la cuota de Google se agoto a mitad del barrido, se abandona el resto:
-    # cada reintento solo gasta mas cuota y retrasa el dia siguiente.
+    # Si Google se acabo de verdad por CUOTA DIARIA a mitad del barrido, se
+    # abandona el resto: cada reintento solo gasta mas cuota y retrasa el dia
+    # siguiente. Este `if` es el unico punto del escaner con permiso para
+    # cortar, y su condicion es `corto_por_cuota`, que solo se enciende con un
+    # 429 diario confirmado por gemini_conn.
     if corto_por_cuota:
         pendientes = len(futuros) - len(viables) - len(fallos_gemini)
-        _log(f"Cuota de Google agotada. Se abandona el resto del barrido.")
+        _log("Cuota DIARIA de Google agotada. Se abandona el resto del "
+             "barrido.")
         resumen["errores"].append(
-            f"Google corto la cuota a mitad del barrido; Kyomoto paro las "
-            f"analisis que faltaban para no gastar mas. Se guardaron "
-            f"{len(viables)} viables; el resto queda pendiente para manana."
+            f"Google agoto la cuota DIARIA (429) en todos los modelos "
+            f"validos; Kyomoto paro las analisis que faltaban para no gastar "
+            f"mas. Presupuesto local: {presupuesto_local()} (el tope es de "
+            f"Google, no del bot). Se guardaron {len(viables)} viables; el "
+            f"resto queda pendiente para manana."
         )
+    # Bandera que lee redactar_fallo() para no decir "la cuota se agoto"
+    # cuando no se agoto. Junto con `causas_fallo` es lo que hace que el
+    # aviso de Telegram diga lo que paso de verdad y no lo primero que
+    # encaje.
+    resumen["gemini_cuota_diaria"] = bool(corto_por_cuota)
+    resumen["gemini_causas"] = dict(causas_fallo)
 
     # ---- Fase 11: alimentar el cortacircuitos ----
     #
@@ -1169,13 +1291,26 @@ def escanear(chat_id: str, dias: int | None = None, progreso=None) -> dict:
         )
 
     if fallos_gemini:
-        # Esto es lo que el codigo original se tragaba en silencio.
+        # Esto es lo que el codigo original se tragaba en silencio. Fase 16:
+        # el aviso ya no es una lista de mensajes crudos, sino un desglose por
+        # CAUSA con los modelos descartados aparte. Sin eso no se puede
+        # distinguir una saturacion temporal de un modelo que ni existe, que
+        # eran justo los dos casos que acababan reportados como cuota
+        # agotada.
         unicos = sorted(set(fallos_gemini))
+        descartados = gemini_conn.modelos_invalidos() - modelos_previos
+        desglose = texto_de_causas(causas_fallo, descartados)
+        if gemini_conn.CAUSA_CUOTA_DIARIA in causas_fallo:
+            veredicto = "SI hubo cuota diaria"
+        else:
+            veredicto = "NO hubo cuota diaria: este fallo no corta el barrido"
         resumen["errores"].append(
-            f"Gemini fallo {len(fallos_gemini)}/{len(a_analizar)} veces: "
+            f"Gemini fallo {len(fallos_gemini)}/{len(a_analizar)} veces "
+            f"[{desglose}] ({veredicto}; {presupuesto_local()}): "
             + " | ".join(unicos[:3])
         )
-        _log(f"⚠️ Gemini fallo {len(fallos_gemini)} veces: {unicos[0][:200]}")
+        _log(f"⚠️ Gemini fallo {len(fallos_gemini)} veces "
+             f"[{desglose}]: {unicos[0][:200]}")
 
     # ---- Linea de monitoreo del ciclo completo ----
     # Los tres numeros, en el orden en que se va descartando, para saber en
@@ -1223,9 +1358,22 @@ def redactar_fallo(chat_id: str, resumen: dict) -> None:
     cuerpo = "🚨 <b>El barrido termino con problemas</b>\n\n"
     for e in resumen["errores"][:5]:
         cuerpo += f"• <code>{telegram_notify._esc(e[:400])}</code>\n"
-    if config.GEMINI_API_KEY and any("GEMINI" in e.upper() for e in resumen["errores"]):
-        cuerpo += (
-            "\n<b>Lo mas probable:</b> la cuota de Google se agoto. Manda "
-            "<code>/cuota</code> para ver el detalle."
-        )
+    # Fase 16: el "lo mas probable es la cuota" se emetia con SOLO ver la
+    # palabra GEMINI en cualquier error, y era exactamente el falso positivo
+    # que confundia al usuario: un 503 o un modelo inexistente acababa
+    # traducido como "la cuota de Google se agoto" con el presupuesto del dia
+    # casi entero sin gastar. Ahora el veredicto lo decide el escaner.
+    if config.GEMINI_API_KEY and any("GEMINI" in e.upper()
+                                     for e in resumen["errores"]):
+        if resumen.get("gemini_cuota_diaria"):
+            cuerpo += (
+                "\n<b>Lo mas probable:</b> la cuota DIARIA de Google se "
+                "agoto. Manda <code>/cuota</code> para ver el detalle."
+            )
+        else:
+            cuerpo += (
+                "\n<b>Nota:</b> NO fue cuota diaria de Google: el "
+                "presupuesto local sigue disponible. Manda "
+                "<code>/cuota</code> para ver el detalle."
+            )
     telegram_notify.enviar(chat_id, cuerpo, html_mode=True)

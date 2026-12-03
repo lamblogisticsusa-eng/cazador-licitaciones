@@ -165,6 +165,41 @@ GEMINI_MODELES_ALTERNATIVOS = os.getenv(
 GEMINI_MODELO_RESPALDO = os.getenv(
     "GEMINI_MODELO_RESPALDO", "gemini-flash-latest").strip()
 
+# --- Fase 16: lista real de modelos y causa real del fallo ---------------
+#
+# Dos problemas distintos que se confundian en el mismo mensaje.
+#
+# 1) MODELOS QUE NO EXISTEN PARA ESTA CUENTA. La cadena de arriba trae seis
+#    nombres, y algunos (gemini-flash-latest, gemini-3.6-flash-lite...) han
+#    devuelto 404 o 400 "no acepta la peticion" en barridos reales. Cada uno
+#    se lleva sus intentos y, peor, aparece en el desglose junto a los que
+#    fallaron de verdad, de modo que el reporte no distingue un modelo
+#    inexistente de un modelo sin cuota.
+#
+#    La cura es preguntarle a la API QUE modelos existen (client.models.list)
+#    y quedarse solo con los que admiten generateContent. Como el listado es
+#    una llamada de red, se cachea en memoria: TTL de media hora, y solo 60
+#    segundos cuando FALLA, para no repetir el error en cada aviso.
+#
+#    GEMINI_SONDEAR_MODELOS=0 lo apaga y se vuelve al comportamiento de
+#    antes: sin sondeo, la cadena es la de config.
+GEMINI_SONDEAR_MODELOS = _bool("GEMINI_SONDEAR_MODELOS", True)
+GEMINI_MODELOS_TTL_SEG = _int("GEMINI_MODELOS_TTL_SEG", 1800)
+GEMINI_MODELOS_TTL_FALLO_SEG = _int("GEMINI_MODELOS_TTL_FALLO_SEG", 60)
+
+# 2) EL 429 DE RITMO NO ES CUOTA. Cuando TODOS los modelos contestan 429
+#    diciendo "per minute" / RPM / TPM, el tope es de ritmo y una espera
+#    corta lo arregla; es el unico caso en el que rendirse a la primera
+#    cuesta analisis que se podrian haber hecho.
+#
+#    15 segundos, y ademas con una sola pausa por ventana (ver
+#    gemini_conn._pausa_de_ritmo): sin esa limitacion, veinte avisos en la
+#    misma situacion dormirian 300 segundos en bloque.
+#
+#    OJO: esto NO se aplica cuando el 429 es diario. Ahi esperar solo
+#    retrasa el mismo 429, y el barrido se corta de verdad.
+GEMINI_PAUSA_RITMO_SEG = _int("GEMINI_PAUSA_RITMO_SEG", 15)
+
 # --- Ventana de busqueda en SAM.gov ---
 # 10 dias: ademas de los avisos nuevos, entra todo lo que se publico durante
 # el fin de semana y el lunes siguiente. Los sabados y domingos se publica

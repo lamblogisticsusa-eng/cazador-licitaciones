@@ -94,7 +94,30 @@ ESQUEMA = {
 
 
 class GeminiError(Exception):
-    pass
+    """
+    Fallo de analisis con la causa REAL ya decidida.
+
+    Fase 16: hasta aqui el escaner decidia si abandonar el barrido buscando
+    la subcadena "429" en el mensaje de usuario, y ese mensaje imprimia
+    "Sin cuota (429): ninguno" aunque no hubiera ni un solo 429. El
+    resultado fue un barrido cortado por "Google corto la cuota" con mas de
+    100 llamadas de presupuesto sin gastar.
+
+    `causa` es el rotulo que manda (gemini_conn.CAUSA_*) y `causas` el
+    desglose completo, en el mismo orden que usa el escaner: primero lo que
+    corta el lote, despues lo que solo merece un aviso. Ambos son None por
+    defecto, y None significa "no lo se": el escaner no corta ante la duda.
+    """
+    causa: str | None = None
+    causas: list[str] | None = None
+
+    def __init__(self, mensaje, causa: str | None = None,
+                 causas: list[str] | None = None):
+        super().__init__(mensaje)
+        if causa is not None:
+            self.causa = causa
+        if causas is not None:
+            self.causas = list(causas)
 
 
 def _get_cliente():
@@ -287,6 +310,72 @@ def _detalle_de_cuota(texto_error: str) -> str:
     if len(partes) == 1:
         return ""
     return "\n".join(partes) + "\n"
+
+
+def _etiqueta_bloque_429(causas) -> str:
+    """
+    Como se titula el bloque de modelos que contestaron 429.
+
+    Antes decia "Sin cuota (429)" siempre, tambien cuando el 429 era de
+    RITMO. Un tope por minuto no es cuota: decirlo como cuota es como se
+    llego a informar "Google corto la cuota" con el presupuesto del dia casi
+    entero sin gastar.
+    """
+    import gemini_conn
+    if gemini_conn.CAUSA_CUOTA_DIARIA in (causas or []):
+        return "Sin cuota (429)"
+    if gemini_conn.CAUSA_RITMO in (causas or []):
+        return "Tope de ritmo (429)"
+    return "Sin cuota (429)"
+
+
+def _parrafo_de_causa(causas) -> str:
+    """
+    La ultima linea del aviso, segun lo que de verdad paso.
+
+    Cada rama termina diciendo que no se pierde nada, que es lo que el
+    usuario necesita saber en cualquier caso; lo que cambia es SI hay que
+    esperar a medianoche, SI se cura solo en unos segundos o SI es un
+    modelo que no sirve. Esa distincion es justamente la que faltaba.
+    """
+    import gemini_conn
+    causas = list(causas or [])
+
+    if gemini_conn.CAUSA_CUOTA_DIARIA in causas:
+        return ("La cuota DIARIA se agota POR MODELO y se reinicia a las "
+                "00:00 del Pacifico (~03:00 Chile). NO es tu clave ni el "
+                "codigo: es el tope del plan gratis. Kyomoto reintentara "
+                "en el proximo barrido y lo que no se analice no se pierde.")
+
+    if gemini_conn.CAUSA_RITMO in causas:
+        return ("Google limito el RITMO (tope por minuto o por tokens). "
+                "NO es cuota ni se gasto el presupuesto del dia: el tope "
+                "se relaja solo en unos segundos. NO es tu clave ni el "
+                "codigo. Kyomoto seguira con el siguiente aviso y lo que "
+                "no se analice no se pierde.")
+
+    if gemini_conn.CAUSA_CORTOCIRCUITO in causas:
+        return ("Otro aviso del mismo barrido ya habia confirmado el 429 "
+                "de Google, asi que este no volvio a llamar. NO es tu "
+                "clave ni el codigo. Kyomoto reintentara en el proximo "
+                "barrido y lo que no se analice no se pierde.")
+
+    if gemini_conn.CAUSA_SATURACION in causas:
+        return ("Es la saturacion de Google, que es transitoria y "
+                "cambia cada hora. NO es tu clave ni el codigo. Kyomoto "
+                "reintentara en el proximo barrido y lo que no se analice "
+                "no se pierde.")
+
+    if gemini_conn.CAUSA_MODELOS_INVALIDOS in causas:
+        return ("Ningun modelo de la lista acepta la peticion (400/404), "
+                "que es un problema del modelo y no de tu clave ni de la "
+                "cuota. Kyomoto los ha dejado al final de la cola y "
+                "reintentara en el proximo barrido: lo que no se analice "
+                "no se pierde.")
+
+    return ("Fallo sin clasificar de Google. NO es tu clave ni el codigo. "
+            "Kyomoto reintentara en el proximo barrido y lo que no se "
+            "analice no se pierde.")
 
 
 def _modelos_sin_cuota(probados: list) -> str:
@@ -1238,6 +1327,12 @@ def analizar(
         incompatibles = cadena.modelos_de("400") + cadena.modelos_de("404")
         texto_err = cadena.texto_ultimo()
 
+        # Fase 16: la causa se decide AQUI, desde la evidencia, y viaja en la
+        # propia excepcion. El escaner no vuelve a mirar el texto: mira
+        # `causas` y solo abandona el lote si esta el 429 DIARIO.
+        causas_lista = gemini_conn.causas_de_eventos(cadena.eventos,
+                                                     cadena.motivo)
+
         if any(e.get("clase") == "401" for e in cadena.eventos):
             raise GeminiError(
                 "Google respondio 401: no reconoce GEMINI_API_KEY como "
@@ -1247,10 +1342,16 @@ def analizar(
                 "2. La clave tiene restriccion de IP. Render usa IPs dinamicas, "
                 "asi que una clave restringida a tu IP local falla ahi.\n"
                 "3. La API Generative Language no esta habilitada.\n"
-                "Verificalo sin escribirla: python probar_clave.py"
+                "Verificalo sin escribirla: python probar_clave.py",
+                causa=gemini_conn.CAUSA_CREDENCIAL,
+                causas=causas_lista,
             ) from cadena.ultimo
 
-        if ya_probados and len(ya_probados) >= len(cola):
+        # SOLO si hubo un 429 diario. Antes entraba aqui con cualquier 429,
+        # incluido el de ritmo, que se cura esperando unos segundos y no
+        # merece ni el aviso de facturacion ni el corte del barrido.
+        if (ya_probados and len(ya_probados) >= len(cola)
+                and gemini_conn.CAUSA_CUOTA_DIARIA in causas_lista):
             raise GeminiError(
                 "Se agotaron TODOS los modelos de la lista (429).\n"
                 "Tu clave SI funciona: esto es el tope del plan gratis, no "
@@ -1271,7 +1372,9 @@ def analizar(
                 "   3. O usa otra cuenta de Google con su propia cuota.\n"
                 "Nada se pierde: los avisos NO se marcan como vistos, "
                 "asi que lo que no alcanzo queda pendiente para el "
-                "proximo barrido."
+                "proximo barrido.",
+                causa=gemini_conn.CAUSA_CUOTA_DIARIA,
+                causas=causas_lista,
             ) from cadena.ultimo
 
         if incompatibles and len(incompatibles) >= len(cola):
@@ -1281,29 +1384,22 @@ def analizar(
                     "%s: no acepta la peticion" % m for m in incompatibles)
                 + ".\nNo es tu clave ni un problema de cuota. Suele ser que el "
                 "modelo no admite alguna opcion de la config. Prueba: "
-                "python sondear_modelos.py"
+                "python sondear_modelos.py",
+                causa=gemini_conn.CAUSA_MODELOS_INVALIDOS,
+                causas=causas_lista,
             ) from cadena.ultimo
 
         raise GeminiError(
             "Ningun modelo de la lista sirve ahora mismo.\n"
-            "   · Sin cuota (429): "
+            "   · " + _etiqueta_bloque_429(causas_lista) + ": "
             + (", ".join(dict.fromkeys(ya_probados)) or "ninguno")
             + "\n   · Sin respuesta (503): "
             + (", ".join(dict.fromkeys(saturados)) or "ninguno")
             + "\n   · No aceptan la peticion: "
             + (", ".join(dict.fromkeys(incompatibles)) or "ninguno")
-            + "\n\n"
-            + (
-                "La cuota se agota POR MODELO y se reinicia a las 00:00 "
-                "del Pacifico (~03:00 Chile). NO es tu clave ni el codigo: "
-                "es el tope del plan gratis. Kyomoto reintentara en el "
-                "proximo barrido y lo que no se analice no se pierde."
-                if ya_probados
-                else "Es la saturacion de Google, que es transitoria y "
-                "cambia cada hora. NO es tu clave ni el codigo. Kyomoto "
-                "reintentara en el proximo barrido y lo que no se analice "
-                "no se pierde."
-            )
+            + "\n\n" + _parrafo_de_causa(causas_lista),
+            causa=causas_lista[0],
+            causas=causas_lista,
         ) from cadena.ultimo
 
     if modelo_usado != config.GEMINI_MODEL:

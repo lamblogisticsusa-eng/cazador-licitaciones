@@ -88,6 +88,7 @@ depender de una configuracion que otro dia alguien cambia y nadie comprueba.
 import logging
 import os
 import re
+import threading
 import time
 
 import config
@@ -207,6 +208,26 @@ _RE_429_RITMO = re.compile(
     re.IGNORECASE)
 
 
+def es_limite_por_minuto_texto(texto) -> bool:
+    """
+    Igual que es_limite_por_minuto, pero sobre el TEXTO ya leido.
+
+    Existe porque la evidencia de un ErrorDeCadena viaja como cadena: cada
+    evento guarda str(exc)[:200], no la excepcion. Sin esta variante tendria
+    que reconstruir la excepcion para volver a clasificarla, y eso es perder
+    el dato original para recuperar algo que ya se tenia.
+
+    False tambien con texto vacio o ilegible, que es el caso por defecto de
+    siempre: sin evidencia de que sea ritmo, se asume cuota.
+    """
+    if not texto:
+        return False
+    try:
+        return bool(_RE_429_RITMO.search(str(texto)))
+    except Exception:
+        return False
+
+
 def es_limite_por_minuto(exc: BaseException) -> bool:
     """
     True si el 429 es de RITMO (tope por minuto) y no de cuota diaria.
@@ -225,9 +246,155 @@ def es_limite_por_minuto(exc: BaseException) -> bool:
         texto = str(exc)
     except Exception:
         return False
-    if not texto:
-        return False
-    return bool(_RE_429_RITMO.search(texto))
+    return es_limite_por_minuto_texto(texto)
+
+
+# ------------------------------------------------------- CAUSA DEL FALLO
+#
+# POR QUE EXISTE ESTE BLOQUE
+#
+# El barrido cortaba con "Google corto la cuota a mitad del barrido" cuando
+# la cuota no estaba agotada. La razon es concreta: la decision se tomaba
+# buscando la subcadena "429" en el MENSAJE de usuario, y ese mensaje
+# imprimia "Sin cuota (429): ninguno" aunque no hubiera ni un solo 429. Un
+# 503 solo, o seis modelos que no aceptan la peticion, terminaba leyendose
+# como cuota agotada y el resto del lote se abandonaba con mas de 100
+# llamadas de presupuesto sin gastar.
+#
+# Aqui la causa se calcula una sola vez, desde la EVIDENCIA (los eventos que
+# recoge ErrorDeCadena), no desde el texto que se le manda al usuario. El
+# que llama guarda el resultado y el escaner decide con el.
+#
+# El orden importa: si hubo un 429 diario, ese es el motivo que manda, aunque
+# encima haya 503. Si no lo hubo, la causa NUNCA puede ser cuota diaria.
+CAUSA_CUOTA_DIARIA = "cuota_diaria"   # 429 de tope diario: el barrido se corta
+CAUSA_RITMO = "ritmo"                 # 429 de tope por minuto: espera y sigue
+CAUSA_SATURACION = "saturacion"       # 503 o red: transitorio, se reintenta
+CAUSA_MODELOS_INVALIDOS = "modelos_invalidos"  # 400/404: el modelo no sirve
+CAUSA_CREDENCIAL = "credencial"       # 401: la clave, fatal
+CAUSA_CORTOCIRCUITO = "cortocircuito"  # otro aviso ya lo habia confirmado
+CAUSA_DESCONOCIDA = "desconocida"
+
+# Como se le cuenta cada causa a un usuario que no lee codigo. Se separa del
+# calculo a proposito: cambiar una frase no puede cambiar la decision.
+ETIQUETA_CAUSA = {
+    CAUSA_CUOTA_DIARIA: "cuota diaria agotada (429)",
+    CAUSA_RITMO: "limite de ritmo por minuto/tokens (429 transitorio)",
+    CAUSA_SATURACION: "saturacion temporal de Google (503)",
+    CAUSA_MODELOS_INVALIDOS: "modelos que no aceptan la peticion (400/404)",
+    CAUSA_CREDENCIAL: "credencial rechazada (401)",
+    CAUSA_CORTOCIRCUITO: "cortacircuito ya encendido por otro aviso",
+    CAUSA_DESCONOCIDA: "fallo sin clasificar",
+}
+
+# Gravedad de cada causa. El numero NO es un puntaje: solo fija quien va
+# primero cuando conviven varias, y por tanto quien queda en causas[0], que
+# es el rotulo que viaja en GeminiError.causa.
+_PESO_CAUSA = {
+    CAUSA_CUOTA_DIARIA: 0,     # el unico que corta el barrido
+    CAUSA_CREDENCIAL: 1,       # sin clave no hay nada que probar
+    CAUSA_SATURACION: 2,
+    CAUSA_RITMO: 3,
+    CAUSA_MODELOS_INVALIDOS: 4,
+    CAUSA_CORTOCIRCUITO: 5,
+    CAUSA_DESCONOCIDA: 6,
+}
+
+
+def causas_de_eventos(eventos, motivo: str = "") -> list[str]:
+    """
+    Las causas presentes en una cadena agotada, ordenadas por gravedad.
+
+    Devuelve una LISTA y no un solo valor porque en la practica conviven: el
+    barrido del 3-dec mezclo modelos que no aceptan la peticion (400), 503 de
+    saturacion y 429 de ritmo, sin ni un 429 diario. Reducirlo a un solo
+    rotulo es exactamente lo que hacia que el reporte mintiera.
+
+    El orden es el de la decision que toma el escaner: primero lo que corta
+    el barrido, despues lo que solo merece un aviso.
+    """
+    salidas: list[str] = []
+    ritmo = False
+    for e in eventos or []:
+        clase = str((e or {}).get("clase") or "")
+        if clase == "401":
+            salidas.append(CAUSA_CREDENCIAL)
+        elif clase == "429":
+            if es_limite_por_minuto_texto((e or {}).get("texto", "")):
+                ritmo = True
+            else:
+                salidas.append(CAUSA_CUOTA_DIARIA)
+        elif clase in ("503", "red"):
+            salidas.append(CAUSA_SATURACION)
+        elif clase in ("400", "404"):
+            salidas.append(CAUSA_MODELOS_INVALIDOS)
+    if ritmo:
+        salidas.append(CAUSA_RITMO)
+    # El motivo que genera consultar_gemini_con_fallback es literalmente
+    # "cortacircuito: ...", con A. Sin buscar las dos grafias el motivo no se
+    # reconocia y la causa salia como "desconocida".
+    motivo_bajo = str(motivo or "").lower()
+    if "cortacircuito" in motivo_bajo or "cortocircuito" in motivo_bajo:
+        salidas.append(CAUSA_CORTOCIRCUITO)
+    if not salidas:
+        salidas.append(CAUSA_DESCONOCIDA)
+    # Orden por GRAVEDAD y no por aparicion: `causas[0]` es la causa que
+    # manda, y con ella se rellena GeminiError.causa. Si el orden fuera el de
+    # los eventos, un 400 anterior a un 429 diario dejaria el 429 diario en
+    # segundo plano y el escaner no cortaria el lote aunque la cuota este
+    # realmente agotada.
+    salidas.sort(key=lambda c: _PESO_CAUSA.get(c, len(_PESO_CAUSA)))
+    # Sin repetir y manteniendo el orden: `list(dict.fromkeys(...))` es la
+    # forma canonica de este repo de deduplicar conservando la primera
+    # aparicion.
+    return list(dict.fromkeys(salidas))
+
+
+def causa_de_cadena(cadena) -> str:
+    """La causa que PRIMERO hay que contar de una ErrorDeCadena."""
+    if cadena is None:
+        return CAUSA_DESCONOCIDA
+    causas = causas_de_eventos(getattr(cadena, "eventos", None),
+                               getattr(cadena, "motivo", ""))
+    return causas[0]
+
+
+def es_cuota_diaria(cadena) -> bool:
+    """
+    True SOLO si la cadena se acabo por tope diario de Google.
+
+    Es la unica condicion con la que el escaner tiene permiso para abandonar
+    el lote. Un 503 no, un 400/404 no, y un 429 de ritmo tampoco: esos tres
+    se arreglan solos o cambiando de modelo, y cortar por ellos dejo barridos
+    enteros sin analizar con el presupuesto del dia intacto.
+    """
+    return CAUSA_CUOTA_DIARIA in causas_de_eventos(
+        getattr(cadena, "eventos", None), getattr(cadena, "motivo", ""))
+
+
+def desglose_de_eventos(eventos) -> dict:
+    """
+    Conteo por clase para el mensaje: {"503": 3, "429": 1, "400": 2, ...}
+
+    Ademas separa el 429 en diario y de ritmo, que es la distincion que el
+    usuario necesita ver para saber si le toca esperar a medianoche o si el
+    problema se resuelve solo en unos segundos.
+    """
+    out: dict = {"503": 0, "red": 0, "429": 0, "429_ritmo": 0,
+                 "429_diario": 0, "400": 0, "404": 0, "401": 0, "otro": 0}
+    for e in eventos or []:
+        clase = str((e or {}).get("clase") or "otro")
+        if clase == "429":
+            if es_limite_por_minuto_texto((e or {}).get("texto", "")):
+                out["429_ritmo"] += 1
+            else:
+                out["429_diario"] += 1
+            out["429"] += 1
+        elif clase in out:
+            out[clase] += 1
+        else:
+            out["otro"] += 1
+    return out
 
 
 # ------------------------------------------------------------------ LOGS
@@ -285,6 +452,214 @@ def _cliente(genai, types, timeout_ms: int):
         # cliente sin timeout es peor que nada, pero romper la llamada entera
         # seria peor todavia.
         return genai.Client(api_key=config.GEMINI_API_KEY)
+
+
+# ------------------------------------------------------- LISTA DE MODELOS
+#
+# QUE HACE
+#
+# Pregunta a la API cuales modelos existen para esta cuenta y cuales admiten
+# generateContent, y con eso recorta la cadena antes de gastar un solo
+# intento. Es la diferencia entre "probamos seis nombres y tres no existen"
+# y "probamos los tres que existen".
+#
+# POR QUE SE CACHEA
+#
+# Es una llamada de red y el barrido hace una peticion por aviso. TTL de
+# media hora, que es mas que suficiente: la lista de modelos de una cuenta no
+# cambia en un barrido. Cuando el sondeo FALLA se recuerda solo un minuto,
+# para que un corte de red momentaneo no deje la cadena sin filtrar hasta el
+# fin del dia, pero tampoco para que cada aviso reintente la lista.
+#
+# POR QUE SE FILTRA SIEMPRE HACIA DELANTE Y NUNCA HACIA CERO
+#
+# Dos guardas, y las dos importan:
+#
+#   · Si de la configuracion NO aparece ni un modelo en la lista, la lista no
+#     habla nuestro idioma (nombres alias, SDK raro, respuesta a medias) y
+#     filtrar con ella dejaria la cadena vacia. Se ignora y se sigue con la
+#     cadena de siempre.
+#   · Si TODO quedaria fuera, se vuelve a la cadena original. Una cadena sin
+#     modelos es peor que una cadena con nombres dudosos: la primera no
+#     analiza nada aunque haya cuota.
+#
+# Ademas, un modelo que ya rechazo la peticion en ESTE proceso se manda al
+# FINAL de la cadena en vez de sacarlo. Sacarlo romperia el contrato de las
+# pruebas existentes (que exigen ver a todos los modelos nombrados cuando
+# todos fallan), y moverlo al fondo consigue lo que de verdad importa: que
+# los modelos buenos se prueben primero y los rotos no consuman intentos
+# mientras quede uno sano.
+_LOCK_MODELOS = threading.Lock()
+_CACHE_MODELOS: dict = {"en": 0.0, "nombres": None, "ttl": 0.0, "hay": False}
+_MODELOS_INVALIDOS: set[str] = set()
+# Puesta a True por cada 400/404: obliga a volver a preguntar la lista en la
+# siguiente cadena, que es cuando el sondeo puede aportar algo nuevo.
+_SONDEO_PENDIENTE = False
+
+
+def marcar_invalido(modelo) -> None:
+    """Anota un modelo que rechazo la peticion (400/404) en este proceso."""
+    nombre = str(modelo or "").strip()
+    if not nombre:
+        return
+    with _LOCK_MODELOS:
+        if nombre not in _MODELOS_INVALIDOS:
+            _MODELOS_INVALIDOS.add(nombre)
+            log.info("%s [INFO] Modelo [%s] marcado como no usable en este "
+                     "proceso (400/404).", _marca(), nombre)
+
+
+def modelos_invalidos() -> set[str]:
+    """Copia de los modelos marcados, para quien quiera reportarlos."""
+    with _LOCK_MODELOS:
+        return set(_MODELOS_INVALIDOS)
+
+
+def limpiar_modelos_invalidos() -> None:
+    """Vacia la marca. Para pruebas y para un arranque limpio."""
+    global _SONDEO_PENDIENTE
+    with _LOCK_MODELOS:
+        _MODELOS_INVALIDOS.clear()
+        _SONDEO_PENDIENTE = True
+
+
+def limpiar_cache_modelos() -> None:
+    """Borra el cache del sondeo. Para pruebas."""
+    global _SONDEO_PENDIENTE
+    with _LOCK_MODELOS:
+        _CACHE_MODELOS.update(en=0.0, nombres=None, ttl=0.0, hay=False)
+        _SONDEO_PENDIENTE = True
+
+
+def _nombres_con_generate_content(respuesta) -> list[str]:
+    """
+    Los nombres de la respuesta que SI admiten generateContent.
+
+    Tolera las dos formas que ha tenido el SDK:
+      · supported_actions=["generateContent"]
+      · supported_generation_methods=["generateContent"]
+
+    Y un modelo sin ninguno de los dos campos se ACEPTA: no poder juzgarlo no
+    es lo mismo que saber que no sirve. Quien filtra es quien tiene la
+    evidencia.
+    """
+    salidas: list[str] = []
+    try:
+        iterable = respuesta if respuesta is not None else []
+        for m in iterable:
+            nombre = str(getattr(m, "name", "") or "")
+            if not nombre and isinstance(m, str):
+                nombre = m
+            nombre = nombre.split("/")[-1].strip()
+            if not nombre:
+                continue
+            acciones = (getattr(m, "supported_actions", None)
+                        or getattr(m, "supported_generation_methods", None))
+            if acciones:
+                try:
+                    vistos = {str(a).replace("_", "").replace("-", "").lower()
+                              for a in acciones}
+                except TypeError:
+                    vistos = set()
+                if vistos and not any("generatecontent" in a for a in vistos):
+                    continue
+            salidas.append(nombre)
+    except Exception as e:
+        log.info("%s [INFO] No se pudo leer la lista de modelos: %s",
+                 _marca(), e)
+        return []
+    return list(dict.fromkeys(salidas))
+
+
+def modelos_validos(cliente=None, refrescar: bool = False) -> list[str] | None:
+    """
+    Modelos que esta cuenta puede llamar, cacheados en memoria.
+
+    Devuelve None cuando NO HAY INFORMACION utilizable: sondeo apagado, sin
+    metodo models.list, llamada fallida o lista vacia. None significa
+    "sigue como estabas", nunca "no hay modelos": filtrar con una lista
+    desconocida dejaria el barrido sin nada que probar.
+    """
+    # OJO: el global va ANTES de la primera lectura de la variable. Python
+    # prohibe usar un nombre por encima de su declaracion global en el mismo
+    # bloque, y eso revienta al IMPORTAR, no en tiempo de ejecucion.
+    global _SONDEO_PENDIENTE
+    if not getattr(config, "GEMINI_SONDEAR_MODELOS", True):
+        return None
+    with _LOCK_MODELOS:
+        cache = dict(_CACHE_MODELOS)
+        pendiente = _SONDEO_PENDIENTE
+    if (cache["hay"] and not refrescar and not pendiente
+            and time.time() - cache["en"] < cache["ttl"]):
+        nombres = cache["nombres"]
+        return list(nombres) if nombres else None
+
+    nombres = None
+    try:
+        el = cliente
+        if el is None:
+            from google import genai
+            from google.genai import types
+            el = _cliente(genai, types, TIMEOUT_MS)
+        listar = getattr(getattr(el, "models", None), "list", None)
+        if callable(listar):
+            nombres = _nombres_con_generate_content(listar())
+    except Exception as e:
+        log.info("%s [INFO] No se pudo sondear la lista de modelos: %s",
+                 _marca(), e)
+        nombres = None
+
+    with _LOCK_MODELOS:
+        _SONDEO_PENDIENTE = False
+        if nombres:
+            _CACHE_MODELOS.update(en=time.time(), nombres=list(nombres),
+                                  ttl=float(getattr(
+                                      config, "GEMINI_MODELOS_TTL_SEG", 1800)),
+                                  hay=True)
+        else:
+            _CACHE_MODELOS.update(
+                en=time.time(), nombres=None, hay=True,
+                ttl=float(getattr(config, "GEMINI_MODELOS_TTL_FALLO_SEG", 60)))
+    if nombres:
+        log.info("%s [INFO] Modelos que admiten generateContent: %s",
+                 _marca(), ", ".join(nombres))
+    return list(nombres) if nombres else None
+
+
+def filtrar_cola(cola, cliente=None, refrescar: bool = False) -> list[str]:
+    """
+    La cadena que conviene probar, con los que no sirven fuera o al fondo.
+
+    Nunca devuelve una cadena vacia: si el filtro dejaria todo fuera, gana la
+    cadena original. Ver la cabecera del bloque de arriba.
+    """
+    original = [m for m in (cola or []) if m]
+    if not original:
+        return original
+    vivos = list(original)
+
+    disponibles = modelos_validos(cliente=cliente, refrescar=refrescar)
+    if disponibles:
+        conjunto = set(disponibles)
+        coinciden = [m for m in vivos if m in conjunto]
+        # Solo se confia en la lista si al menos un nombre de NUESTRA cadena
+        # aparece en ella. Si no aparece ninguno, la lista no describe esta
+        # configuracion y filtrar con ella seria un tiro en el pie.
+        if coinciden:
+            fuera = [m for m in vivos if m not in conjunto]
+            if fuera:
+                log.info("%s [INFO] Fuera de la cadena por no existir para "
+                         "esta cuenta: %s", _marca(), ", ".join(fuera))
+            vivos = coinciden
+
+    marcados = [m for m in vivos if m in modelos_invalidos()]
+    if marcados:
+        vivos = ([m for m in vivos if m not in modelos_invalidos()]
+                 + marcados)
+
+    if not vivos:
+        return list(original)
+    return vivos
 
 
 def _llamar_una_vez(genai, types, modelo: str, prompt: str,
@@ -356,6 +731,10 @@ def llamar(prompt: str, contrato: str = "", *,
         cola.append(suplente)
     if not suplente and len(cola) == 1 and cola[0] != principal:
         cola.insert(0, principal)
+    # Los que esta cuenta no puede llamar se sacan aqui y no en el llamador:
+    # esta funcion es la que decide el orden, y un sondeo repartido por los
+    # call sites acabaria haciendo uno distinto en cada sitio.
+    cola = filtrar_cola(cola)
 
     ultima = None
     # Igual que en consultar_gemini_con_fallback: un SOLO bloque de backoff por
@@ -542,6 +921,12 @@ def consultar_gemini_con_fallback(prompt: str, contrato: str = "", *,
     cola = [m for m in (cola or [config.GEMINI_MODEL]) if m]
     if respaldo and respaldo not in cola:
         cola.append(respaldo)
+    # Fase 16: fuera los que esta cuenta no puede llamar (sondeo de
+    # models.list) y al FONDO los que ya rechazaron la peticion en este
+    # proceso. Se hace aqui, una sola vez, antes del primer intento: el
+    # objetivo es que un modelo que no existe no consuma ni un intento ni
+    # aparezca en el desglose como si hubiera fallado de verdad.
+    cola = filtrar_cola(cola, cliente=cliente)
     extra = dict(config_extra or {})
     eventos: list[dict] = []
 
@@ -646,6 +1031,18 @@ def consultar_gemini_con_fallback(prompt: str, contrato: str = "", *,
                             cola[indice + 1])
                     break
                 if clase in ("429", "400", "404"):
+                    # Fase 16: llegar aqui con un 400 o un 404 significa que el
+                    # modelo rechazo la peticion DOS veces (la segunda ya sin
+                    # thinking_budget) o que directamente no existe. Ese es el
+                    # momento de dejar de gastar intentos en el: se marca, y a
+                    # partir de la siguiente cadena va al fondo de la cola.
+                    #
+                    # Solo aqui y no antes: un 400 al primer intento todavia
+                    # puede ser thinking_budget, que es un problema de la
+                    # peticion y no del modelo, y tirar un modelo por eso es
+                    # el error que ya se cometio una vez.
+                    if clase in ("400", "404"):
+                        marcar_invalido(modelo)
                     if indice + 1 < len(cola):
                         log.warning(
                             "%s [WARNING] Solicitud [%s]: %s en [%s]. Cambio "
@@ -675,12 +1072,23 @@ def consultar_gemini_con_fallback(prompt: str, contrato: str = "", *,
             # si esto merece un mensaje propio o solo una linea en el log.
             _log_contingencia(contrato, cola[indice], modulo)
 
-    # Cuando la cola ENTERA se agota por CUOTA, hay una pausa antes de
-    # rendirse. No es un capricho: mientras un aviso duerme, los demas pueden
-    # leer el cortacircuito y abandonar el lote sin gastar su propia cuota en
-    # descubrir lo mismo. Solo con 429; si fue saturacion, esperar no sirve de
-    # nada, porque no hay cuota que reponer.
-    if any(e.get("clase") == "429" for e in eventos):
+    # La cola se acabo, y hay DOS motivos distintos que no se deben confundir
+    # ni en la espera ni en el mensaje. Ver causas_de_eventos.
+    #
+    #   · Cuota DIARIA -> la pausa de siempre (GEMINI_PAUSA_SEG x 3). Mientras
+    #     un aviso duerme, los demas pueden leer el cortacircuito y abandonar
+    #     el lote sin gastar su propia cuota en descubrir lo mismo.
+    #
+    #   · Tope de RITMO (429 por minuto o por tokens) -> NO es cuota: no hay
+    #     nada que reponer a medianoche y una espera corta basta para que el
+    #     siguiente aviso entre. Antes este caso se etiquetaba igual que el de
+    #     arriba, y el barrido se cortaba con mas de 100 llamadas de
+    #     presupuesto sin gastar.
+    #
+    #   · Saturacion (503) o modelos invalidos (400/404) -> no se duerme:
+    #     esperar no repone nada y solo alarga el fallo.
+    causas_finales = causas_de_eventos(eventos)
+    if CAUSA_CUOTA_DIARIA in causas_finales:
         pausa = float(getattr(config, "GEMINI_PAUSA_SEG", 0) or 0) * 3
         if pausa > 0:
             log.warning("%s [WARNING] Solicitud [%s]: la cola entera se quedo "
@@ -690,9 +1098,47 @@ def consultar_gemini_con_fallback(prompt: str, contrato: str = "", *,
                 esperar(pausa)
             except Exception:
                 pass
+    elif CAUSA_RITMO in causas_finales:
+        _pausa_de_ritmo(esperar, contrato)
 
     raise ErrorDeCadena(
         "Se agotaron los %d modelos de la cola" % len(cola), eventos, ultimo)
+
+
+# La ultima pausa de ritmo, con su ventana. Sin este candado, veinte avisos
+# en la misma situacion dormirian veinte veces seguidas y el barrido se
+# alargaria mas de lo que gana.
+_ULTIMA_PAUSA_RITMO = 0.0
+_LOCK_PAUSA_RITMO = threading.Lock()
+
+
+def _pausa_de_ritmo(esperar, contrato: str) -> None:
+    """
+    Pausa corta cuando TODO fallo por tope de ritmo, una vez por ventana.
+
+    Es el "pausa corta y reintenta" del encargo, aplicado en el sitio donde
+    se sabe que la cola entera se acabo. Se limita a una pausa por
+    GEMINI_PAUSA_RITMO_SEG para que un lote grande no se convierta en media
+    hora de sueno acumulado: la idea es darle al limite de ritmo tiempo de
+    bajar, no esperar a que se cure.
+    """
+    global _ULTIMA_PAUSA_RITMO
+    pausa = float(getattr(config, "GEMINI_PAUSA_RITMO_SEG", 0) or 0)
+    if pausa <= 0:
+        return
+    with _LOCK_PAUSA_RITMO:
+        ahora = time.time()
+        if ahora - _ULTIMA_PAUSA_RITMO < pausa:
+            return
+        _ULTIMA_PAUSA_RITMO = ahora
+    log.warning(
+        "%s [WARNING] Solicitud [%s]: 429 de RITMO (no de cuota) en toda la "
+        "cola. Pausa %.0fs y el siguiente aviso vuelve a probar.",
+        _marca(), contrato, pausa)
+    try:
+        esperar(pausa)
+    except Exception:
+        pass
 
 
 def _log_contingencia(contrato: str, modelo: str, modulo: str) -> None:
