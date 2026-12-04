@@ -335,6 +335,11 @@ def _etiqueta_bloque_429(causas) -> str:
     import gemini_conn
     if gemini_conn.CAUSA_CUOTA_DIARIA in (causas or []):
         return "Sin cuota (429)"
+    if gemini_conn.CAUSA_CUOTA_MODELO in (causas or []):
+        # Fase 18: un 429 diario de UN modelo, con el resto en pie, no es
+        # "sin cuota" del conjunto. Titularlo igual que el caso de arriba
+        # volvia a meter al usuario en la confusion que arreglo la Fase 16.
+        return "Cuota de UN modelo (429)"
     if gemini_conn.CAUSA_RITMO in (causas or []):
         return "Tope de ritmo (429)"
     return "Sin cuota (429)"
@@ -357,6 +362,18 @@ def _parrafo_de_causa(causas) -> str:
                 "00:00 del Pacifico (~03:00 Chile). NO es tu clave ni el "
                 "codigo: es el tope del plan gratis. Kyomoto reintentara "
                 "en el proximo barrido y lo que no se analice no se pierde.")
+
+    if gemini_conn.CAUSA_CUOTA_MODELO in causas:
+        # Fase 18: aqui NO se promete medianoche, porque no hay nada que
+        # esperar a medianoche: los demas modelos contestaron con 503, con
+        # tope de ritmo o con un 400/404, que se arreglan solos o cambiando
+        # de modelo. Prometer "00:00" ahi era el diagnostico falso que se
+        # estaba corrigiendo.
+        return ("UN solo modelo se quedo sin cuota diaria; los demas "
+                "contestaron con saturacion (503), tope de ritmo u otro "
+                "problema, NO con la cuota del dia agotada. NO es tu clave "
+                "ni el codigo. Kyomoto seguira con el siguiente aviso y lo "
+                "que no se analice no se pierde.")
 
     if gemini_conn.CAUSA_RITMO in causas:
         return ("Google limito el RITMO (tope por minuto o por tokens). "

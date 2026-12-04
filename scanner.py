@@ -547,6 +547,7 @@ def filtrar_notificables(viables: list) -> list:
 _ORDEN_CAUSAS = (
     gemini_conn.CAUSA_CUOTA_DIARIA,
     gemini_conn.CAUSA_SATURACION,
+    gemini_conn.CAUSA_CUOTA_MODELO,
     gemini_conn.CAUSA_RITMO,
     gemini_conn.CAUSA_MODELOS_INVALIDOS,
     gemini_conn.CAUSA_CREDENCIAL,
@@ -560,8 +561,10 @@ _ORDEN_CAUSAS = (
 # lleva delante un numero.
 _ETIQUETA_CONTADA = {
     gemini_conn.CAUSA_CUOTA_DIARIA: "por cuota diaria (429)",
-    gemini_conn.CAUSA_RITMO: "por limite de ritmo (429 transitorio)",
     gemini_conn.CAUSA_SATURACION: "por saturacion temporal (503)",
+    gemini_conn.CAUSA_CUOTA_MODELO: "por cuota diaria de UN modelo (429 "
+                                     "puntual, los demas en pie)",
+    gemini_conn.CAUSA_RITMO: "por limite de ritmo (429 transitorio)",
     gemini_conn.CAUSA_MODELOS_INVALIDOS: "por modelo incompatible (400/404)",
     gemini_conn.CAUSA_CREDENCIAL: "por credencial rechazada (401)",
     gemini_conn.CAUSA_CORTOCIRCUITO: "por cortacircuito",
@@ -583,6 +586,28 @@ def causas_de_fallo(err) -> list[str]:
         unica = getattr(err, "causa", None)
         causas = [unica] if unica else []
     return [c for c in causas if c]
+
+
+def es_fallo_de_servicio(causas) -> bool:
+    """
+    True si el fallo habla de Google o de la red, y no solo de un modelo.
+
+    Fase 18. Un aviso cuya cadena entera devolvio 400/404 no es una caida
+    del servicio: la API contesto. Contarlo igual hacia que el
+    cortacircuitos de IA se armara con el servicio sano (y el cierre del
+    barrido dijera "es un fallo de la API de Gemini"), y que el reporte
+    contara como operativo algo que no lo es. Ese es el "inflar el conteo
+    de fallos operativos como si hubiera caido el servicio".
+
+    Una causa sola basta: si el aviso tiene ademas un 503, un 429 o una
+    credencial rechazada, hay servicio fallando y se cuenta. Sin causas
+    declaradas se asume servicio, que es lo conservador: el coste de no
+    contar un fallo real es dejar la racha congelada, no armar una pausa
+    que no toca.
+    """
+    if not causas:
+        return True
+    return any(c != gemini_conn.CAUSA_MODELOS_INVALIDOS for c in causas)
 
 
 def texto_de_causas(causas: dict, descartados=None) -> str:
@@ -962,6 +987,12 @@ def escanear(chat_id: str, dias: int | None = None, progreso=None) -> dict:
     )
 
     fallos_gemini: list[str] = []
+    # Fase 18: de esos fallos, CUANTOS hablan del servicio (Google o la red)
+    # y cuantos solo de un modelo que no sirve (400/404). `fallos_gemini` sigue
+    # contando TODO, porque un aviso que no se analizo sigue sin analizarse; lo
+    # que va al cortacircuitos de IA es este contador, que es el que decide si
+    # se puede afirmar "la API de Gemini esta cayendo".
+    fallos_servicio = 0
     viables: list[tuple[int, dict]] = []
     throttle = threading.Semaphore(max(1, config.GEMINI_WORKERS))
     corto_por_cuota = False
@@ -1040,14 +1071,21 @@ def escanear(chat_id: str, dias: int | None = None, progreso=None) -> dict:
                 causas = causas_de_fallo(e) or [gemini_conn.CAUSA_DESCONOCIDA]
                 for _c in causas:
                     causas_fallo[_c] = causas_fallo.get(_c, 0) + 1
+                # Fase 18: un 400/404 del principio al fin no es una caida del
+                # servicio y no puede sumar en el cortacircuitos de IA.
+                if es_fallo_de_servicio(causas):
+                    fallos_servicio += 1
                 _log(f"   Gemini fallo en {nid[:8]} "
                      f"[{', '.join(causas)}]: {texto.splitlines()[0][:90]}")
-                # SOLO el 429 de cuota DIARIA corta el lote. Buscar la
-                # subcadena "429" en el mensaje era el bug: el mensaje la
-                # llevaba aunque no hubiera ni un solo 429, asi que un 503 o
-                # seis modelos incompatibles acababan leyendose como cuota
-                # agotada y el resto del lote se abandonaba con mas de 100
-                # llamadas de presupuesto sin gastar.
+                # SOLO el 429 de cuota DIARIA corta el lote, y ademas tiene que
+                # ser de TODOS los modelos (Fase 18): `causas` ya trae
+                # CAUSA_CUOTA_MODELO en vez de CAUSA_CUOTA_DIARIA cuando hay un
+                # 429 diario solo y el resto en 503. Buscar la subcadena "429"
+                # en el mensaje era el bug de la Fase 16: el mensaje la llevaba
+                # aunque no hubiera ni un solo 429, asi que un 503 o seis
+                # modelos incompatibles acababan leyendose como cuota agotada y
+                # el resto del lote se abandonaba con mas de 100 llamadas de
+                # presupuesto sin gastar.
                 if gemini_conn.CAUSA_CUOTA_DIARIA in causas:
                     corto_por_cuota = True
                     # Enciende el cortacircuitos: los hilos que aun quedan se
@@ -1068,6 +1106,9 @@ def escanear(chat_id: str, dias: int | None = None, progreso=None) -> dict:
                 continue
             except Exception as e:
                 fallos_gemini.append(f"{type(e).__name__}: {e}")
+                # Fase 18: sin causa declarada no se puede descartar que sea el
+                # servicio, y el criterio conservador es contar.
+                fallos_servicio += 1
                 _log(f"   Error inesperado en {nid[:8]}: {e}")
                 # Mismo trato que arriba: fallo inesperado no es "ya analizado".
                 quota.liberar(nid)
@@ -1125,8 +1166,15 @@ def escanear(chat_id: str, dias: int | None = None, progreso=None) -> dict:
     #
     # Con `futuros` vacio da 0/0, que `ia_registrar` interpreta como "sin
     # llamadas": no suma ni resetea.
+    #
+    # Fase 18: el segundo argumento ya NO es `len(fallos_gemini)` sino
+    # `fallos_servicio`. Un barrido donde todo fallo fue 400/404 llega aqui
+    # como 0 exitos y 0 fallos de servicio: no suma la racha ni la resetea,
+    # que es lo correcto, porque no hubo caida. Antes sumaba, y N barridos
+    # seguidos con modelos incompatibles armaban el cortacircuitos y el
+    # cierre decia "es un fallo de la API de Gemini" con la API viva.
     exitos_ia = max(0, len(futuros) - len(fallos_gemini))
-    resumen["ia_estado"] = quota.ia_registrar(exitos_ia, len(fallos_gemini))
+    resumen["ia_estado"] = quota.ia_registrar(exitos_ia, fallos_servicio)
     if resumen["ia_estado"].get("activa"):
         _log(
             f"⚠️ Cortacircuitos de IA ARMADO: "
@@ -1303,7 +1351,17 @@ def escanear(chat_id: str, dias: int | None = None, progreso=None) -> dict:
         if gemini_conn.CAUSA_CUOTA_DIARIA in causas_fallo:
             veredicto = "SI hubo cuota diaria"
         else:
-            veredicto = "NO hubo cuota diaria: este fallo no corta el barrido"
+            # Fase 18: "NO hubo cuota diaria" dejaba sin rotulo al fallo que
+            # mando de verdad. El tenia que inferir la saturacion de 503 o el
+            # 400/404 leyendo el desglose a mano; ahora se nombra aqui, que es
+            # la linea que se lee entera sin mirar nada mas.
+            dominante = next(
+                (c for c in _ORDEN_CAUSAS if causas_fallo.get(c)), "")
+            veredicto = (
+                "NO hubo cuota diaria; fallo dominante "
+                f"{_ETIQUETA_CONTADA.get(dominante, 'sin clasificar')}; "
+                "no corta el barrido"
+            )
         resumen["errores"].append(
             f"Gemini fallo {len(fallos_gemini)}/{len(a_analizar)} veces "
             f"[{desglose}] ({veredicto}; {presupuesto_local()}): "

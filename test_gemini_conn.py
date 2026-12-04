@@ -295,6 +295,12 @@ for nombre, exc, mot in (("400", _400(), "peticion invalida"),
                        dormir=_dormir)
     check("  Un %s (%s) tampoco se reintenta" % (nombre, mot),
           _m == "B" and ESPERAS == [], "-> %r / %r" % (_m, ESPERAS))
+    # Fase 18: llamar() ahora MARCA el modelo que devuelve 400/404, asi que
+    # esta vuelta deja la "A" marcada. Se limpia AL FINAL: la vuelta que viene
+    # tiene que empezar con la "A" en su sitio (o `filtrar_cola` la mandaria
+    # al fondo y el doble contestaria "ok" en la "A"), y lo mismo el 503 de
+    # mas abajo, que mide que el reintento se hace en el principal.
+    gc.limpiar_modelos_invalidos()
 
 print()
 print("  Y un 503 SI se reintenta, porque es transitorio:")
@@ -390,6 +396,11 @@ print()
 print("=" * 74)
 print("7) LA CADENA, Y CUANDO NO HAY NADA")
 print("=" * 74)
+# Fase 18: guardia. `llamar()` marca el modelo que devuelve 400/404, y esta
+# seccion mide el ORDEN de la cadena, no el marcado: si alguna seccion de
+# arriba dejara un modelo marcado, `filtrar_cola` lo mandaria al fondo y
+# "A agota sus 3 intentos" dejaria de medir lo que dice medir.
+gc.limpiar_modelos_invalidos()
 _instalar([_503(), _503(), _503(), _429(), "ok"])
 _limpiar_esperas()
 _t, _m = gc.llamar("p", "W7", modelo="A", respaldo="Z", cadena=["A", "B", "C"],

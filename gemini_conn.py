@@ -268,6 +268,12 @@ def es_limite_por_minuto(exc: BaseException) -> bool:
 # El orden importa: si hubo un 429 diario, ese es el motivo que manda, aunque
 # encima haya 503. Si no lo hubo, la causa NUNCA puede ser cuota diaria.
 CAUSA_CUOTA_DIARIA = "cuota_diaria"   # 429 de tope diario: el barrido se corta
+# Fase 18. El 429 diario de UN SOLO modelo, con el resto del lote fallando
+# por 503, por 400/404 o por tope de ritmo. Eso NO es la cuota del dia
+# agotada: hay modelos en pie. Antes los dos casos eran indistinguibles y el
+# escaner cortaba todo el barrido con la frase "en todos los modelos
+# validos", que era mentira.
+CAUSA_CUOTA_MODELO = "cuota_modelo"   # 429 diario de un modelo: NO corta
 CAUSA_RITMO = "ritmo"                 # 429 de tope por minuto: espera y sigue
 CAUSA_SATURACION = "saturacion"       # 503 o red: transitorio, se reintenta
 CAUSA_MODELOS_INVALIDOS = "modelos_invalidos"  # 400/404: el modelo no sirve
@@ -279,6 +285,7 @@ CAUSA_DESCONOCIDA = "desconocida"
 # calculo a proposito: cambiar una frase no puede cambiar la decision.
 ETIQUETA_CAUSA = {
     CAUSA_CUOTA_DIARIA: "cuota diaria agotada (429)",
+    CAUSA_CUOTA_MODELO: "cuota diaria de UN solo modelo (429 puntual)",
     CAUSA_RITMO: "limite de ritmo por minuto/tokens (429 transitorio)",
     CAUSA_SATURACION: "saturacion temporal de Google (503)",
     CAUSA_MODELOS_INVALIDOS: "modelos que no aceptan la peticion (400/404)",
@@ -293,12 +300,45 @@ ETIQUETA_CAUSA = {
 _PESO_CAUSA = {
     CAUSA_CUOTA_DIARIA: 0,     # el unico que corta el barrido
     CAUSA_CREDENCIAL: 1,       # sin clave no hay nada que probar
-    CAUSA_SATURACION: 2,
-    CAUSA_RITMO: 3,
-    CAUSA_MODELOS_INVALIDOS: 4,
-    CAUSA_CORTOCIRCUITO: 5,
-    CAUSA_DESCONOCIDA: 6,
+    CAUSA_SATURACION: 2,       # 503: manda sobre cualquier 429 parcial
+    CAUSA_CUOTA_MODELO: 3,     # un modelo sin cuota, con los demas en pie
+    CAUSA_RITMO: 4,
+    CAUSA_MODELOS_INVALIDOS: 5,
+    CAUSA_CORTOCIRCUITO: 6,
+    CAUSA_DESCONOCIDA: 7,
 }
+
+
+def cuota_diaria_confirmada(eventos) -> bool:
+    """
+    True SOLO si TODOS los modelos que contestaron quedaron en 429 DIARIO.
+
+    Fase 18. Un unico 429 que no pareciera de ritmo bastaba para que
+    `causas_de_eventos` devolviera CAUSA_CUOTA_DIARIA, y con esa causa el
+    escaner cortaba TODO el barrido, gastaba el contador de fallos y mandaba
+    "Google agoto la cuota DIARIA (429) en todos los modelos validos". Con
+    cinco modelos saturados (503) y uno solo sin cuota, el diagnostico
+    correcto es saturacion, no cuota.
+
+    La regla es por MODELO y con su ULTIMO evento: un modelo que termino en
+    503, en 400/404 o en un 429 de RITMO sigue en pie, asi que no hay
+    agotamiento diario del conjunto. Sin eventos no se puede afirmar nada y
+    devuelve False: ante la duda el escaner no corta, que es el criterio de
+    siempre (ver es_cuota_diaria).
+    """
+    ultimo: dict[str, tuple[str, str]] = {}
+    for e in eventos or []:
+        e = e or {}
+        ultimo[str(e.get("modelo") or "")] = (
+            str(e.get("clase") or ""),
+            str(e.get("texto") or ""),
+        )
+    if not ultimo:
+        return False
+    for clase, texto in ultimo.values():
+        if clase != "429" or es_limite_por_minuto_texto(texto):
+            return False
+    return True
 
 
 def causas_de_eventos(eventos, motivo: str = "") -> list[str]:
@@ -312,9 +352,15 @@ def causas_de_eventos(eventos, motivo: str = "") -> list[str]:
 
     El orden es el de la decision que toma el escaner: primero lo que corta
     el barrido, despues lo que solo merece un aviso.
+
+    Fase 18: el 429 diario NO se declara a la ligera. Si algun modelo que
+    contesto no quedo en 429 diario, la causa que sale es CAUSA_CUOTA_MODELO
+    y no CAUSA_CUOTA_DIARIA, que es la unica con permiso para cortar. Ver
+    cuota_diaria_confirmada.
     """
     salidas: list[str] = []
     ritmo = False
+    cuota_diaria = False
     for e in eventos or []:
         clase = str((e or {}).get("clase") or "")
         if clase == "401":
@@ -323,11 +369,21 @@ def causas_de_eventos(eventos, motivo: str = "") -> list[str]:
             if es_limite_por_minuto_texto((e or {}).get("texto", "")):
                 ritmo = True
             else:
-                salidas.append(CAUSA_CUOTA_DIARIA)
+                cuota_diaria = True
         elif clase in ("503", "red"):
             salidas.append(CAUSA_SATURACION)
         elif clase in ("400", "404"):
             salidas.append(CAUSA_MODELOS_INVALIDOS)
+    if cuota_diaria:
+        # Fase 18: el 429 diario solo es la CUOTA DIARIA del ciclo cuando
+        # TODOS los modelos que contestaron quedaron en 429 diario. Si
+        # alguno quedo en 503, en 400/404 o en 429 de ritmo, hay modelos en
+        # pie y el fallo dominante es de otra naturaleza: ponerle el rotulo
+        # de cuota DIARIA ahi era exactamente el falso positivo que cortaba
+        # el barrido entero y lo reportaba como agotamiento diario.
+        salidas.append(
+            CAUSA_CUOTA_DIARIA if cuota_diaria_confirmada(eventos)
+            else CAUSA_CUOTA_MODELO)
     if ritmo:
         salidas.append(CAUSA_RITMO)
     # El motivo que genera consultar_gemini_con_fallback es literalmente
@@ -367,6 +423,11 @@ def es_cuota_diaria(cadena) -> bool:
     el lote. Un 503 no, un 400/404 no, y un 429 de ritmo tampoco: esos tres
     se arreglan solos o cambiando de modelo, y cortar por ellos dejo barridos
     enteros sin analizar con el presupuesto del dia intacto.
+
+    Fase 18: tampoco basta con que APAREZCA un 429 diario. Hace falta que
+    todos los modelos que contestaron hayan quedado en 429 diario; con un
+    429 diario solo y el resto en 503 la respuesta es False, que es el caso
+    que se reportaba como "cuota DIARIA agotada en todos los modelos".
     """
     return CAUSA_CUOTA_DIARIA in causas_de_eventos(
         getattr(cadena, "eventos", None), getattr(cadena, "motivo", ""))
@@ -791,6 +852,15 @@ def llamar(prompt: str, contrato: str = "", *,
                 # Cuota diaria, peticion invalida o modelo inexistente: insistir
                 # es perder el tiempo. Se registra y se pasa al respaldo.
                 if clase in ("429", "400", "404", "401"):
+                    # Fase 18: un 400/404 es del MODELO, no del servicio. Se
+                    # marca aqui, igual que en consultar_gemini_con_fallback,
+                    # para que la siguiente cadena lo deje al fondo en vez de
+                    # volver a gastar una peticion en el. Antes lo marcaba solo
+                    # esa otra entrada, y los que llaman a esta funcion
+                    # (capa_b, estructurador, lote_consolidado) lo
+                    # reintentaban en cada llamada.
+                    if clase in ("400", "404"):
+                        marcar_invalido(modelo_prueba)
                     log.warning(
                         "%s [WARNING] Solicitud [%s]: %s en [%s] (intento "
                         "%s/%s). No se reintenta un %s.", _marca(), contrato,
