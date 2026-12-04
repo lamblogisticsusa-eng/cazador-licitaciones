@@ -59,6 +59,17 @@ ESQUEMA = {
     "empaque": "str",
     "entregas": "[str]",
     "notas_descarga": "str",
+    # Perfil ideal "Alto Valor Bien Especificado ~$100k" (Fase 17).
+    #
+    # `marca_o_equal` es la marca/modelo que el aviso nombra cuando escribe
+    # "Brand-Name or Equal" o exige una marca concreta; vacio si no la
+    # nombra. `plazo_entrega` es el plazo de entrega (lead time) escrito en
+    # el aviso o en los adjuntos, en UNA frase corta; vacio si no esta
+    # escrito. Los dos se LEEN del texto: un NSN o una marca inventados
+    # hacen que el RFQ pida algo que el pliego no dice, que es exactamente
+    # el error que ya prohibe nsn/numeros_parte.
+    "marca_o_equal": "str",
+    "plazo_entrega": "str",
     # Los gatillos de riesgo, con el vocabulario CERRADO que se le lista en
     # el prompt. La clasificacion (🚩/🟡/🟢) no la hace el modelo: la
     # calcula complejidad.py a partir de estos hechos, para que sea
@@ -568,6 +579,48 @@ LO QUE YA NO DESCALIFICA (importante: antes si lo hacia)
   Ante la duda, si hay producto fisico y el margen sale, es viable = true.
   Descartar de mas deja dinero sobre la mesa.
 
+PERFIL IDEAL (premialo, no lo descartes)
+
+  Hay un tipo de licitacion que conviene encabezar, y es la que cumple
+  ESTAS tres cosas a la vez:
+
+    1. VALOR entre USD {config.PERFIL_VALOR_MIN:,.0f} y
+       USD {config.TOPE_USD:,.0f}, con prioridad a partir de
+       USD {config.PERFIL_VALOR_OBJETIVO:,.0f}. Es el rango donde el
+       pedido vale el trabajo de cotizar y aun cabe en el tope.
+    2. COMPRA LIMPIA: Total Small Business Set-Aside (FAR 19.5), adquisicion
+       comercial FAR Part 12, Firm-Fixed Price y FOB Destination. Nada de
+       servicios continuos, obras, IDIQ abierto sin cantidad firme ni
+       requisitos militares pesados (esos ya los cubren los vetos de
+       arriba; aqui solo se pide que NO los tenga).
+    3. ESPECIFICACION CERRADA: el texto nombra marca y modelo, o trae Part
+       Number (P/N), NSN, o especificaciones salientes concretas
+       ("Brand-Name or Equal", equipamiento cientifico, laboratorio,
+       instrumentacion, optica, electronica industrial o maquinaria
+       comercial). Con codigo, el fabricante o distribuidor de EE.UU.
+       cotiza HOY; sin codigo solo contesta preguntas.
+
+  Por que premiarlo: con especificacion cerrada se puede pedir RFQ
+  DIRECTO al fabricante o distribuidor en Estados Unidos (ver bloque RFQ),
+  que es la via mas rapida de precio firme. Cuando encuentres una,
+  marcala en la ficha:
+
+    - `marca_o_equal`: si el aviso escribe "Brand-Name or Equal" o nombra
+      una marca/modelo concreta, ponla tal cual ("Brand-Name or Equal:
+      Fluke 87V"). Si no la nombra, "".
+    - `plazo_entrega`: si el aviso o los adjuntos dicen un plazo de
+      entrega (days after award, delivery lead time, "entrega en 30
+      dias"), ponlo en una frase corta en ingles. Si no lo dicen, "".
+      NO lo inventes: un plazo inventado hace que el distribuidor
+      prometa una fecha que no puede cumplir.
+    - `especificacion_tecnica_clave` y `numeros_parte`: ahi va el P/N o
+      la NSN exacta, que es con lo que se arma el RFQ.
+
+  Que NO hace falta para ser ideal: descripcion completa, precio
+  publicado, ni que el pliego este en ingles. Lo que hace falta es
+  producto fisico, valor en el rango y codigo que identifique que se
+  compra.
+
 MODELO ECONOMICO (esto es lo mas importante, hazlo bien)
 
 Mi cliente es una empresa unipersonal en CHILE que:
@@ -637,6 +690,20 @@ SI ES VIABLE, ENTREGA:
                                   liftgate, descarga o restriccion de
                                   acceso, en UNA frase en ingles. "" si no
                                   menciona nada.
+  marca_o_equal                 : si el aviso o los adjuntos escriben
+                                  "Brand-Name or Equal" o nombra una marca
+                                  y modelo concretos, pon la frase tal cual
+                                  con la marca ("Brand-Name or Equal:
+                                  Fluke 87V"). "" si no nombra ninguna.
+                                  NO lo deduzcas de un P/N: una marca que
+                                  no esta escrita no se inventa.
+  plazo_entrega                 : si el aviso o los adjuntos dicen un
+                                  plazo de entrega (delivery lead time,
+                                  days after award, "delivery in 30 days"),
+                                  UNA frase corta en ingles con ese plazo.
+                                  "" si no lo dicen. NO lo inventes: un
+                                  plazo inventado hace que el distribuidor
+                                  prometa una fecha que no puede cumplir.
   cumple                        : SOLO valores de esta lista cerrada, y
                                   SOLO los que esten escritos en la
                                   descripcion o en los adjuntos:
@@ -1597,6 +1664,12 @@ def analizar(
         "empaque": _empaque(datos.get("empaque")),
         "entregas": _direcciones(datos.get("entregas")),
         "notas_descarga": _limpiar_ia(datos.get("notas_descarga"))[:200],
+        # Fase 17, perfil ideal ~$100k: marca "Brand-Name or Equal" y plazo
+        # de entrega. Van al fichero porque son los dos datos con los que
+        # el distribuidor decide si cotiza hoy; vacio si el aviso no los
+        # trae, igual que nsn/numeros_parte.
+        "marca_o_equal": _limpiar_ia(datos.get("marca_o_equal"))[:200],
+        "plazo_entrega": _limpiar_ia(datos.get("plazo_entrega"))[:200],
         # Se guarda YA canonizado: solo pueden entrar los nombres del
         # vocabulario cerrado de complejidad.py. Guardar lo que el modelo
         # dijo con sus propias palabras seria dar por bueno algo que aun

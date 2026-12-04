@@ -153,6 +153,81 @@ def penalizacion_certeza(a: dict) -> tuple[float, list[str]]:
     return 0.0, []
 
 
+def _escrito(valor) -> bool:
+    """
+    ¿Este campo del analisis trae algo escrito?
+
+    `numeros_parte` es una LISTA, y `str([])` es "[]", que es truthy: sin
+    esta funcion una lista vacia contaria como "hay codigo" y el bonus se
+    daria sin que nadie haya escrito un numero de parte. Un texto vacio o
+    de espacios tampoco cuenta.
+    """
+    if isinstance(valor, (list, tuple)):
+        return any(str(x).strip() for x in valor)
+    return bool(str(valor or "").strip())
+
+
+def bono_perfil_ideal(a: dict) -> tuple[float, list[str]]:
+    """
+    Bonus de ORDEN para el perfil ideal "Alto Valor Bien Especificado
+    ~$100k".
+
+    Es el MISMO perfil que filters.bono_perfil_ideal, pero contesta otra
+    pregunta y se lee de otros datos:
+
+      * filters.puntuar decide CUANTO PESA el aviso para pasar el piso de
+        puntaje, y se lee del aviso crudo (opp + texto).
+      * aqui se decide EN QUE POSICION de la lista de Telegram sale, y se
+        lee del analisis ya montado, que es lo unico que hay cuando se
+        ordena.
+
+    No hay doble conteo: el puntaje de filters.puntuar entra por
+    `puntos_previos`, que prioridad() solo ESCRIBE en los motivos, y el
+    numero que se ordena sale de puntos(ganancia, margen, dias), que no lo
+    mira. Son dos canales distintos para dos preguntas distintas, la misma
+    division que ya separa hard_reject (si SALE) de prioridad (en que
+    ORDEN sale).
+
+    Sin imports nuevos: todo sale de config y de los campos que el
+    analisis ya trae. La deteccion es por campo estructurado y no por
+    regex, por la misma razon por la que este modulo es puro: aqui no hay
+    texto crudo que buscar.
+
+    Devuelve (0.0, []) en cuanto una condicion falla. Es un bonus, no un
+    veto: jamas resta y no puede sacar a nadie de la lista. Las tres
+    condiciones son las del perfil:
+
+      1. VALOR entre PERFIL_VALOR_MIN y TOPE_USD.
+      2. Total Small Business Set-Aside (FAR 19.502-2).
+      3. Especificacion cerrada: NSN, P/N o modelo escrito. Sin codigo no
+         se puede pedir RFQ directo al fabricante, que es justo lo que
+         hace valer la pena este perfil.
+    """
+    valor = a.get("valor_contrato_usd")
+    if isinstance(valor, bool) or not isinstance(valor, (int, float)):
+        return 0.0, []
+    if not (config.PERFIL_VALOR_MIN <= float(valor) <= config.TOPE_USD):
+        return 0.0, []
+
+    # Mismo criterio que filters._es_total_small_business, aqui leido del
+    # analisis en vez del aviso crudo: un 8(a), un SDVOSB o "SBA" a secas
+    # no es el mercado total de PYMEs que pide el perfil.
+    if "TOTAL SMALL" not in str(a.get("set_aside") or "").strip().upper():
+        return 0.0, []
+
+    if not any(_escrito(x) for x in (a.get("nsn"), a.get("numeros_parte"),
+                                     a.get("modelo_especifico"))):
+        return 0.0, []
+
+    bonus = float(config.PRIORIDAD_PERFIL_IDEAL)
+    motivo = "perfil ideal ~$100k bien especificado"
+    if float(valor) >= config.PERFIL_VALOR_OBJETIVO:
+        bonus += float(config.PRIORIDAD_PERFIL_100K)
+        motivo = ("perfil ideal ~$100k bien especificado "
+                  "(ticket $%s)" % f"{valor:,.0f}")
+    return bonus, [motivo]
+
+
 def prioridad(puntos_previos: int, a: dict) -> tuple[float, list[str]]:
     """
     (prioridad 0..100, motivos) para un aviso ya notificable.
@@ -173,7 +248,12 @@ def prioridad(puntos_previos: int, a: dict) -> tuple[float, list[str]]:
 
     bruto = puntos(g, m, d)
     castigo, motivo_castigo = penalizacion_certeza(a)
-    final = max(bruto - castigo, 0.0)
+    # Fase 17: el bonus del perfil ideal ~$100k. Se suma ANTES del corte
+    # en 100.0. Ese corte es inerte hoy -puntos() suma como mucho
+    # 45+30+25 = 100 y el castigo solo resta- y esta para que el bono no
+    # pueda romper la garantia 0..100 del dia en que sume algo mas.
+    bonus_perfil, motivos_perfil = bono_perfil_ideal(a)
+    final = min(max(bruto + bonus_perfil - castigo, 0.0), 100.0)
 
     motivos: list[str] = [
         "ganancia neta $%s (topa en $%s)" % (
@@ -184,6 +264,7 @@ def prioridad(puntos_previos: int, a: dict) -> tuple[float, list[str]]:
             f"{d:.0f}", config.PRIORIDAD_DIAS_TOPE),
         "senales del filtro: %s pts" % int(puntos_previos),
     ]
+    motivos.extend(motivos_perfil)
     if motivo_castigo:
         motivos.extend(motivo_castigo)
     return final, motivos

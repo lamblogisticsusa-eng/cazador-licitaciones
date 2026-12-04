@@ -1883,6 +1883,30 @@ def formatear_analisis(a: dict) -> str:
     # Y a donde llega, en cuantas entregas y con que empaque, que es lo
     # que decide el flete y el plazo.
     L.append(f"📍 Logística: {_esc(_logistica(a))}")
+    # --- Perfil ideal ~$100k bien especificado (Fase 17) ---
+    # Tres datos que el distribuidor de EE.UU. lee ANTES de decidir si
+    # cotiza hoy, y que la ficha no mostraba: la marca que el aviso nombra
+    # cuando escribe "Brand-Name or Equal", el plazo de entrega escrito en
+    # el pliego, y el motivo concreto de viabilidad que dicto la IA. El P/N
+    # exacto ya sale en la linea de NSN/P/N de arriba, que es la misma
+    # fuente que usa el RFQ.
+    #
+    # Los tres son condicionales por CLAVE, no por valor: si el analisis
+    # no los trae, la linea no existe y la ficha queda byte a byte igual
+    # que antes. Eso es lo que miden las pruebas de 4096 y de orden de
+    # bloques, cuyos fixtures no traen estos campos.
+    _marca = " ".join(str(a.get("marca_o_equal") or "").split())
+    if _marca:
+        L.append(f"🏷️ Brand-Name o marca: {_esc(_marca[:180])}")
+    _plazo = " ".join(str(a.get("plazo_entrega") or "").split())
+    if _plazo:
+        L.append(f"🚚 Plazo de entrega: {_esc(_plazo[:140])}")
+    # "Resumen rápido" (mas abajo) es el veredicto de friccion_engine; este
+    # es el POR QUE cotizable del propio analizador. Sin el, la ficha
+    # decia que era viable sin decir nunca por que.
+    _viab = " ".join(str(a.get("motivo_facilidad") or "").split())
+    if _viab:
+        L.append(f"✅ Viabilidad comercial: <i>{_esc(_viab[:220])}</i>")
     L.append("")
     L.append(_SEPARADOR)
     L.append("")

@@ -528,6 +528,116 @@ def bonos_comerciales(texto: str) -> tuple[int, list[str]]:
     return puntos, motivos
 
 
+# --- Perfil ideal "Alto Valor Bien Especificado ~$100k" (Fase 17) ---
+#
+# El tipo de compra limpia, en pares (etiqueta, regex) para que el motivo
+# diga CUAL coincide, igual que _ARQUETIPOS. Se exigen DOS de las tres:
+# FOB Destination a secas no distingue una compra comercial limpia de
+# cualquier otro aviso, porque es una condicion de ENTREGA y no de
+# ADQUISICION. Solo suma; jamas revoca un veto, que ya corrieron arriba.
+_RE_ADQ: tuple[tuple[str, re.Pattern], ...] = (
+    ("FAR Part 12 / commercial item",
+     re.compile(r"\b(?:FAR\s*(?:PART\s*)?12(?:\(\d+\))?|commercial\s+items?)\b",
+                re.I)),
+    ("Firm-Fixed Price",
+     re.compile(r"\b(?:firm\s*fixed\s*price|FFP)\b", re.I)),
+    ("FOB Destination", re.compile(r"\bFOB\s+Destination\b", re.I)),
+)
+
+
+def _es_total_small_business(opp: dict) -> bool:
+    """
+    ¿Este aviso es un Total Small Business Set-Aside (FAR 19.502-2)?
+
+    Solo el TOTAL. Un 8(a), un SDVOSB, un HUBZone o "SBA" a secas son
+    programas de pequena empresa distintos, con reglas de competencia
+    distintas, y el perfil ideal pide explicitamente el total: es el que
+    deja al mercado entero de PYMEs compitiendo dentro del mismo
+    set-aside, que es donde un distribuidor de catalogo cotiza sin
+    pelear contra una unica firma designada.
+    """
+    valor = str(opp.get("typeOfSetAside") or "").strip().upper()
+    return "TOTAL SMALL" in valor
+
+
+def bono_perfil_ideal(opp: dict, texto: str) -> tuple[int, list[str]]:
+    """
+    El bonus del perfil ideal: ticket de USD 80.000 a USD 250.000 con
+    prioridad a partir de USD 100.000, Total Small Business Set-Aside
+    (FAR 19.5) y especificacion tecnica cerrada (marca/modelo, P/N, NSN o
+    una especificacion comercial/arquetipo concreta).
+
+    `texto` tiene que venir CRUDO (tal cual lo trae el aviso), no el
+    `combo` de puntuar. Esa distincion no es cosmética: `_texto()` pasa a
+    minusculas y borra toda la puntuacion, y `valor_declarado()` busca
+    "$142,000" CON el signo y la coma. Leido desde `combo` no encontraba
+    ningun importe, el rango nunca se cumplia y el perfil entero quedaba
+    en silencio. La deteccion de claridad, en cambio, si se hace sobre el
+    texto normalizado, que es el mismo que ya recorren los demas bonos.
+
+    Tres condiciones, y las tres con datos que ya estan a mano:
+
+      1. VALOR en rango. Se lee con valor_declarado(), la misma funcion
+         que aplica el tope de TOPE_USD antes de gastar una llamada a
+         Gemini, para que no haya dos lecturas distintas del mismo numero.
+      2. COMPRA LIMPIA: Total Small Business Set-Aside.
+      3. ESPECIFICACION CERRADA: se reutiliza bonos_comerciales() en vez
+         de repetir los regex. Es la MISMA senal que ya sumo el bloque de
+         arriba; aqui solo se pregunta si hubo alguna, no se vuelve a
+         sumar.
+
+    Por que un bono y no un veto: este modulo solo sabe subir el puntaje
+    de un aviso que ya aguanto todos los vetos (servicio, ITAR, defensa,
+    destino extranjero, fecha vencida, NAICS). Sacar un aviso valido
+    exigiria mirar lo que el veto ya miro, y ahi es donde se rompen las
+    oportunidades validas. Solo suma, y con maximo 10 puntos:
+    PUNTAJE_MINIMO sigue mandando.
+
+    El modulo es puro (re + config): no lee la red, no toca la base.
+    """
+    puntos = 0
+    motivos: list[str] = []
+
+    valor, _ = valor_declarado(str(texto or ""))
+    if valor is None or not (config.PERFIL_VALOR_MIN <= valor <= config.TOPE_USD):
+        return 0, []
+
+    if not _es_total_small_business(opp):
+        return 0, []
+
+    # Normalizado AQUI y no en el caller: los regex de bonos_comerciales
+    # y los arquetipos estan escritos para el texto ya pasado por _texto().
+    senales, _ = bonos_comerciales(_texto(texto))
+    if not senales:
+        return 0, []
+
+    puntos += config.BONO_PERFIL_IDEAL
+    motivos.append(
+        "perfil ideal: ticket $%s en el rango $%s-%s, Total Small Business "
+        "y especificacion cerrada (+%d)"
+        % (f"{valor:,.0f}", f"{config.PERFIL_VALOR_MIN:,.0f}",
+           f"{config.TOPE_USD:,.0f}", config.BONO_PERFIL_IDEAL)
+    )
+
+    if valor >= config.PERFIL_VALOR_OBJETIVO:
+        puntos += config.BONO_PERFIL_100K
+        motivos.append(
+            "ticket de $100k o mas ($%s): RFQ directo a fabricante "
+            "(+%d)" % (f"{valor:,.0f}", config.BONO_PERFIL_100K)
+        )
+
+    coincidencias = [etiqueta for etiqueta, patron in _RE_ADQ
+                     if patron.search(texto)]
+    if len(coincidencias) >= 2:
+        puntos += config.BONO_PERFIL_ADQ_COMERCIAL
+        motivos.append(
+            "adquisicion limpia: %s (+%d)"
+            % (", ".join(coincidencias), config.BONO_PERFIL_ADQ_COMERCIAL)
+        )
+
+    return puntos, motivos
+
+
 def puntuar(opp: dict, descripcion: str = "") -> tuple[int, list[str]]:
     """
     Devuelve (puntaje, motivos). Los motivos se muestran en /debug para que
@@ -790,6 +900,28 @@ def puntuar(opp: dict, descripcion: str = "") -> tuple[int, list[str]]:
     if w_senales:
         puntos += w_senales
         motivos.extend(motivos_senales)
+
+    # --- Perfil ideal "Alto Valor Bien Especificado ~$100k" (Fase 17) ---
+    # Ultimo bloque, por la misma razon que el de arriba: suma y jamas
+    # revoca un veto, porque todos los vetos devuelven antes de llegar
+    # aqui. Las tres condiciones (ticket en rango, Total Small Business,
+    # especificacion cerrada) las evalua bono_perfil_ideal; si no se
+    # cumplen las tres, devuelve (0, []) y este bloque ni se nota.
+    #
+    # OJO: va el texto CRUDO y NO `combo`. combo es el de siempre,
+    # pasado por _texto() (minusculas, sin puntuacion), y
+    # valor_declarado() necesita ver "$142,000" con su signo y su coma
+    # para reconocer un importe. Con combo no encontraba ninguno, el
+    # rango nunca se cumplia y el perfil entero se quedaba en silencio.
+    crudo_txt = " ".join(
+        str(x) for x in (opp.get("title"),
+                         opp.get("description_original") or descripcion)
+        if str(x or "").strip()
+    )
+    w_perfil, motivos_perfil = bono_perfil_ideal(opp, crudo_txt)
+    if w_perfil:
+        puntos += w_perfil
+        motivos.extend(motivos_perfil)
 
     return puntos, motivos
 

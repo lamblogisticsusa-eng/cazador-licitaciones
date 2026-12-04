@@ -11,6 +11,14 @@ MIN = config.MIN_USD
 MAX = config.TOPE_USD
 HORAS = config.INTERVALO_HORAS
 
+
+def _entero(valor, por_defecto: int = 0) -> int:
+    """Entero defensivo: el resumen lo pueden armar los tests a mano."""
+    try:
+        return int(valor)
+    except (TypeError, ValueError):
+        return por_defecto
+
 # Apertura segun cuantos resultados salieron.
 SALUDOS = {
     "muchas": "Kyomoto se lucio hoy ✨",
@@ -74,6 +82,49 @@ def resumen_escaneo(r: dict) -> str:
             f"Reintento en ~{_ia.get('minutos_restantes', 0)} min"
         )
     lineas.append(f"💎 <b>Viables para ti: {viables}</b>")
+    # Fase 17: el DESPACHO, no solo el veredicto.
+    #
+    # Sin estas lineas, un barrido con 3 viables y 3 bloqueados por
+    # hard_reject se leia IGUAL que uno con 3 viables y 3 tarjetas
+    # enviadas: la tarjeta no podia distinguir "salieron" de "no
+    # salieron", y el motivo del bloqueo quedaba unicamente en el log de
+    # Render (scanner._log). Los datos ya estaban en el resumen
+    # (notificadas / hard_reject / hard_reject_motivo), que es lo que ya
+    # imprime scanner.resumen_ciclo por consola; solo faltaba volcarlos a
+    # la tarjeta.
+    #
+    # Se entra por CLAVE y no por valor a proposito: un resumen armado a
+    # mano (los tests, /escaneo manual) no trae estas claves y la linea no
+    # existe ahi, igual que ya pasa con embudo_texto e ia_estado. Y es
+    # reporte puro: no cambia ningun filtro, ninguna regla de negocio ni
+    # el conteo de viables.
+    if "notificadas" in r:
+        lineas.append(
+            f"📨 Enviadas a Telegram: <b>{_entero(r.get('notificadas'))}</b>"
+        )
+        _bloqueadas = _entero(r.get("hard_reject"))
+        if _bloqueadas:
+            _motivos = r.get("hard_reject_motivo")
+            _detalle = ""
+            if isinstance(_motivos, dict) and _motivos:
+                # De mayor a menor, para que la primera sea la que mas
+                # cayo. sorted explicito: no depende de como se armo el
+                # dict, y una clave no numerica no revienta el orden.
+                _pares = sorted(
+                    _motivos.items(),
+                    key=lambda kv: (-_entero(kv[1]), str(kv[0])),
+                )
+                _detalle = ", ".join(
+                    f"{_m} x{_n}" for _m, _n in
+                    ((str(k), _entero(v)) for k, v in _pares) if _n
+                )[:200]
+            lineas.append(
+                f"🛑 <b>{_bloqueadas} viables no salieron</b>: "
+                f"bloqueo duro"
+                + (f" — {_detalle}" if _detalle else "")
+            )
+        if config.DRY_RUN:
+            lineas.append("<i>DRY_RUN activo: no se envian mensajes</i>")
     q = r.get("cuota") or {}
     if q:
         lineas.append("")

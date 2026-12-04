@@ -458,6 +458,37 @@ BONO_CODIGO_IDENTIFICADO = _int("BONO_CODIGO_IDENTIFICADO", 3)
 # de filters.puntuar por la misma razon que ellas.
 BONO_ARQUETIPO = _int("BONO_ARQUETIPO", 4)
 
+# --- Perfil ideal "Alto Valor Bien Especificado ~$100k" (Fase 17) ---
+#
+# Tres condiciones a la vez, y las tres son de datos que ya estan en la
+# mano: el rango de ticket, el set-aside de Total Small Business y la
+# senal de especificacion cerrada que ya detecta bonos_comerciales.
+#
+#   1. VALOR entre PERFIL_VALOR_MIN y TOPE_USD (TOPE_USD es el techo de
+#      siempre, USD 250.000: no se duplica aqui, se reutiliza). Por encima
+#      de PERFIL_VALOR_OBJETIVO el pedido ya justifica un RFQ directo al
+#      fabricante, y por eso ese tramo tiene bono propio.
+#   2. COMPRA LIMPIA: Total Small Business Set-Aside (FAR 19.5). Solo el
+#      TOTAL cuenta: un 8(a), un SDVOSB o "SBA" a secas no es el mismo
+#      mercado y no recibe este bono.
+#   3. ESPECIFICACION CERRADA: marca/modelo, Part Number, NSN o una
+#      especificacion comercial/arquetipo concreta. Es la diferencia entre
+#      cotizar una pieza y cotizar "repuestos varios": con codigo el
+#      mayorista responde precio, sin el solo responde preguntas.
+#
+# Todo suma y nada veta. Estas constantes NO tocan PUNTAJE_MINIMO, ni el
+# rango MIN_USD..TOPE_USD, ni ninguna formula financiera: el bono entra al
+# final de filters.puntuar, despues de todos los vetos, y solo puede
+# subir el puntaje de un aviso que ya aguanto todo lo demas.
+PERFIL_VALOR_MIN = _float("PERFIL_VALOR_MIN", 80000.0)
+PERFIL_VALOR_OBJETIVO = _float("PERFIL_VALOR_OBJETIVO", 100000.0)
+BONO_PERFIL_IDEAL = _int("BONO_PERFIL_IDEAL", 5)
+BONO_PERFIL_100K = _int("BONO_PERFIL_100K", 3)
+# FAR Part 12 / commercial item, Firm-Fixed Price y FOB Destination: el
+# tipo de compra limpia. Cuentan las senales presentes, no una sola: FOB
+# Destination a secas no distingue una compra comercial de cualquier otra.
+BONO_PERFIL_ADQ_COMERCIAL = _int("BONO_PERFIL_ADQ_COMERCIAL", 2)
+
 # --- Prioridad de notificacion (Fase 14) ---
 #
 # Un solo numero 0..100 para ordenar, en vez del par (margen, puntos) que
@@ -486,6 +517,18 @@ PRIORIDAD_DIAS_TOPE = _int("PRIORIDAD_DIAS_TOPE", 30)
 # hard_reject ya se ocupa de los casos extremos. Aqui lo que se castiga es
 # una estimacion que no se puede defender, para que no encabece la lista.
 PRIORIDAD_CASTIGO_BAJA = _int("PRIORIDAD_CASTIGO_BAJA", 15)
+
+# Perfil ideal ~$100k en el ORDEN de salida (Fase 17). Es el mismo
+# perfil que los BONO_PERFIL_* de arriba, pero contesta otra pregunta:
+# filters.puntuar dice cuanto pesa el aviso para pasar el piso de
+# puntaje, y aqui se dice en que posicion de la lista de Telegram sale.
+#
+# Se suma a bruto y recien despues se corta en 100.0. El corte es inerte
+# hoy: puntos() suma como mucho 45+30+25 = 100 y el castigo solo resta,
+# asi que bruto - castigo nunca pasa de 100.0. El min() esta para que el
+# bono no pueda romper la garantia 0..100 del dia en que sume algo mas.
+PRIORIDAD_PERFIL_IDEAL = _float("PRIORIDAD_PERFIL_IDEAL", 6.0)
+PRIORIDAD_PERFIL_100K = _float("PRIORIDAD_PERFIL_100K", 3.0)
 
 GEMINI_TEMPERATURE = _float("GEMINI_TEMPERATURE", 0.2)
 GEMINI_THINKING_BUDGET = _int("GEMINI_THINKING_BUDGET", 0)
