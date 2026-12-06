@@ -889,6 +889,12 @@ SI ES VIABLE, ENTREGA:
   observaciones                 : 1-2 frases de advertencia
 
 FORMATO DE SALIDA: SOLO un objeto JSON valido, sin markdown, sin ```.
+El objeto tiene que llegar COMPLETO: cierra todas las llaves y todos los
+valores antes de terminar, no cortes a mitad de un campo, no dejes nada
+despues del cierre final, no anadas comentarios ni texto explicativo.
+Si no te queda espacio para todo, prefiere dejar una clave con su valor
+por defecto antes que dejar el objeto a medias: un JSON a medias no se
+puede leer y el aviso entero se pierde.
 Las claves son exactamente:
 {json.dumps(ESQUEMA, indent=2, ensure_ascii=False)}
 
@@ -975,6 +981,76 @@ def _extraer_json(texto: str) -> dict:
         raise GeminiError(
             f"Gemini devolvio JSON que no es un objeto: {type(datos).__name__} | {str(datos)[:300]}")
     return datos
+
+
+# Fase 19: cuantas veces se vuelve a llamar cuando el modelo devuelve el
+# JSON vacio, cortado o ilegible. Esto NO es politica de transporte (esa
+# vive en gemini_conn: backoff, cambio de modelo, reintento sin
+# thinking_budget). Aqui solo se reintenta el PARSEO, que es cuando el
+# modelo se salto el formato o se quedo sin tokens para cerrar el objeto:
+# un fallo del MODELO, no de la red, y que una segunda pasada suele arreglar.
+REINTENTOS_JSON = 2
+
+
+def _finish_reason(respuesta) -> str:
+    """El finish_reason del primer candidato, o "desconocido".
+
+    El SDK lo devuelve como enumerado, asi que se pasa a str para poder
+    registrarlo tal cual. Es lo que distingue de un vistazo un corte por
+    limite de tokens (MAX_TOKENS) de un cierre normal (STOP) o de un
+    bloqueo de seguridad, que son tres cosas muy distintas para el usuario.
+    """
+    try:
+        candidatos = getattr(respuesta, "candidates", None) or [None]
+        motivo = getattr(candidatos[0], "finish_reason", None)
+        return str(motivo) if motivo is not None else "desconocido"
+    except Exception:
+        return "desconocido"
+
+
+def _consultar_json(llamar, max_reintentos: int = REINTENTOS_JSON):
+    """
+    Llama a Gemini (via el callable `llamar`) y devuelve
+    (texto, modelo_usado, respuesta, datos) con el JSON ya parseado.
+
+    Si el JSON sale vacio, incompleto o ilegible se vuelve a llamar hasta
+    `max_reintentos` veces ANTES de rendirse. El caso real es el modelo
+    cortado a mitad de un campo o escribiendo algo que no es JSON: la
+    segunda pasada, con la misma config y temperatura 0, sale bien casi
+    siempre, y sin esto el aviso entero se daba por perdido.
+
+    Los fallos de TRANSPORTE (429/503/red) no se tocan aqui: suben tal cual
+    hasta el except de analizar(), que es el que sabe contarlos y dar el
+    aviso de cuota al usuario. Solo se reintenta lo que parsea mal.
+    """
+    ultimo_error = None
+    for vuelta in range(max_reintentos + 1):
+        texto, modelo_usado, respuesta = llamar()
+        motivo = _finish_reason(respuesta)
+        try:
+            crudo = respuesta.text
+        except Exception:
+            crudo = ""
+        if crudo is None:
+            raise GeminiError(f"Gemini no genero contenido (finish_reason={motivo})")
+        try:
+            datos = _extraer_json(crudo)
+        except GeminiError as err:
+            ultimo_error = err
+            if vuelta >= max_reintentos:
+                raise
+            log.warning(
+                "JSON ilegible de Gemini (finish_reason=%s, modelo=%s, "
+                "intento %d/%d): se vuelve a llamar. %s",
+                motivo, modelo_usado, vuelta + 1, max_reintentos, err)
+            continue
+        if "MAX_TOKENS" in motivo:
+            log.warning(
+                "Gemini corto la respuesta por limite de tokens "
+                "(finish_reason=%s, modelo=%s): subir GEMINI_MAX_OUTPUT_TOKENS",
+                motivo, modelo_usado)
+        return crudo, modelo_usado, respuesta, datos
+    raise ultimo_error  # no alcanzable: el bucle siempre sale por arriba
 
 
 def _num(valor):
@@ -1339,9 +1415,15 @@ def analizar(
     avisos sin monto siguen bloqueados por fallo cerrado, que es el
     comportamiento de siempre.
     """
-    # La llamada sale por gemini_conn. Aqui no queda politica de reintentos: ni
-    # backoff, ni cambio de modelo, ni el reintento sin thinking_budget. Vive ahi
-    # para que /pdf y el barrido hagan lo mismo ante un 503.
+    # La llamada sale por gemini_conn. La politica de TRANSPORTE (backoff,
+    # cambio de modelo, el reintento sin thinking_budget) vive ahi, para
+    # que /pdf y el barrido hagan lo mismo ante un 503.
+    #
+    # Y aqui se queda ademas el reintento de PARSEO (Fase 19): si el
+    # modelo devuelve el JSON vacio, cortado o ilegible, _consultar_json
+    # vuelve a llamar dos veces antes de rendirse. Ese fallo es del MODELO,
+    # no de la red, y reintentarlo dentro del nucleo solo lo repartiria entre
+    # /pdf, el barrido y el analisis sin que nadie supiera por que.
     #
     # Lo que SI se queda aqui es el TEXTO PARA EL USUARIO, que es de este
     # modulo y de ningun otro: el aviso largo que explica cuantos modelos se
@@ -1379,9 +1461,11 @@ def analizar(
     ]
 
     import gemini_conn
-    try:
-        (texto, modelo_usado,
-         respuesta) = gemini_conn.consultar_gemini_con_fallback(
+
+    def _llamar_ia():
+        """La llamada a Gemini, tal cual. _consultar_json la vuelve a
+        invocar si el modelo devuelve el JSON vacio, cortado o ilegible."""
+        return gemini_conn.consultar_gemini_con_fallback(
             prompt,
             contrato=(opp or {}).get("solicitationNumber", ""),
             thinking_budget=config.GEMINI_THINKING_BUDGET,
@@ -1404,6 +1488,12 @@ def analizar(
             devolver_respuesta=True,
             modulo="gemini_analyzer",
         )
+
+    try:
+        # El texto, el modelo y el JSON parseado salen de aqui, con los
+        # reintentos de JSON ya aplicados. Lo que sigue abajo no cambia.
+        (texto, modelo_usado,
+         respuesta, datos) = _consultar_json(_llamar_ia)
     except gemini_conn.ErrorDeCadena as cadena:
         # El nucleo devuelve la EVIDENCIA, no el mensaje. Aqui se cuenta.
         ya_probados = cadena.modelos_de("429")
@@ -1489,16 +1579,11 @@ def analizar(
     if modelo_usado != config.GEMINI_MODEL:
         log.info("Va con %s: el de verdad iba saturado", modelo_usado)
 
-    try:
-        texto = respuesta.text
-    except Exception:
-        texto = ""
-    if texto is None:
-        bloque = getattr(respuesta, "candidates", [None])[0]
-        motivo = getattr(bloque, "finish_reason", "desconocido")
-        raise GeminiError(f"Gemini no genero contenido (finish_reason={motivo})")
-
-    datos = _extraer_json(texto)
+    # `texto`, `respuesta` y `datos` ya vienen de _consultar_json, que es
+    # quien lee .text, quien deja el finish_reason en el log y quien
+    # reintenta si el modelo se queda a mitad del objeto. Aqui no se
+    # parsea nada mas: si el JSON no salio, ya se ha vuelto a llamar las
+    # veces que tocan y el error que sube es el ultimo de verdad.
 
     if not isinstance(datos.get("viable"), bool):
         raise GeminiError(f"Gemini no devolvio el campo booleano 'viable': {texto[:200]}")

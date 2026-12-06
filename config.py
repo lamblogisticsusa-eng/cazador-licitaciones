@@ -530,7 +530,12 @@ PRIORIDAD_CASTIGO_BAJA = _int("PRIORIDAD_CASTIGO_BAJA", 15)
 PRIORIDAD_PERFIL_IDEAL = _float("PRIORIDAD_PERFIL_IDEAL", 6.0)
 PRIORIDAD_PERFIL_100K = _float("PRIORIDAD_PERFIL_100K", 3.0)
 
-GEMINI_TEMPERATURE = _float("GEMINI_TEMPERATURE", 0.2)
+# Fase 19: 0.0 en vez de 0.2. Con temperatura el modelo re-redacta el
+# objeto en cada pasada y alguna vez se sale del formato, que es una de las
+# formas en que aparece el JSON cortado. A 0 la salida es determinista y el
+# parseo deja de depender de la suerte. Compartida por el analisis y por el
+# smoke test de /selftest, que usan la misma config a proposito.
+GEMINI_TEMPERATURE = _float("GEMINI_TEMPERATURE", 0.0)
 GEMINI_THINKING_BUDGET = _int("GEMINI_THINKING_BUDGET", 0)
 # Espera ante un 503 antes de cambiar de modelo. Lasweapon documented
 # documentan los picos como temporales, pero en la practica duran minutos,
@@ -541,7 +546,14 @@ GEMINI_ESPERA_503 = _float("GEMINI_ESPERA_503", 20.0)
 # 3000 caracteres de descripcion basta para decidir y para estimar precio;
 # pedir mas solo quema cuota.
 MAX_CHARS_DESCRIPCION = _int("MAX_CHARS_DESCRIPCION", 3000)
-GEMINI_MAX_OUTPUT_TOKENS = _int("GEMINI_MAX_OUTPUT_TOKENS", 2048)
+# Fase 19: 2048 se quedaba corto. max_output_tokens es un TECHO, no un
+# pedido: si el modelo termina antes no gasta nada de mas, y la cuota del
+# plan gratis se mide por peticiones, no por tokens de salida. Con 2048 el
+# corte llegaba a mitad de un valor (una especificacion tecnica, una lista
+# de entregas), el objeto no parseaba y el aviso se perdia por "JSON
+# ilegible de Gemini" cuando el analisis en si ya estaba bien. 8192 deja
+# margen para el caso gordo sin costar nada en los casos normales.
+GEMINI_MAX_OUTPUT_TOKENS = _int("GEMINI_MAX_OUTPUT_TOKENS", 8192)
 TIMEOUT_HTTP = _int("TIMEOUT_HTTP", 45)
 MAX_REINTENTOS = _int("MAX_REINTENTOS", 3)
 
