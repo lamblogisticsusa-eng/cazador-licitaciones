@@ -19,6 +19,7 @@ import prioridad
 import quota
 import sam_api
 import store
+import strategy_config
 import telegram_notify
 
 log = logging.getLogger("kyomoto.scanner")
@@ -200,6 +201,7 @@ ETIQUETAS_EMBUDO: list[tuple[str, str]] = [
     ("puntaje", "bajo el piso de puntaje"),
     ("complejidad", "complejidad/riesgo alto"),
     ("valor", "fuera del rango USD"),
+    ("estructura", "contrato marco / no por precio"),
     ("duplicados", "duplicados por titulo"),
     ("sin_texto", "sin descripcion todavia"),
     ("reserva", "cupos ya reservados hoy"),
@@ -658,6 +660,48 @@ def escanear(chat_id: str, dias: int | None = None, progreso=None) -> dict:
     # que la primera y la ultima puntuacion de este barrido ven los mismos
     # pesos aunque alguien escriba el fichero a mitad de camino.
     autocalibracion.refrescar()
+    # Fase 20: lo mismo, pero con los parametros operativos. Se recargan en
+    # CADA barrido y no solo al importar, que era el problema: cambiar un
+    # techo significaba tocar codigo y reiniciar el proceso. Aqui es otra
+    # vez un stat, no una lectura si el fichero no ha cambiado, y lo que
+    # llega de fuera (JSON o variables de entorno) manda sobre el default.
+    #
+    # Si algo sale mal aqui no se corta el barrido: un parametro ilegible
+    # se queda en su default, que es el valor de siempre, y el ciclo sigue.
+    try:
+        _vivos = strategy_config.refrescar()
+        if _vivos:
+            _log(
+                "Parametros vivos: tope USD {max:,.0f} | ganancia min USD "
+                "{min:,.0f} | factoring {rate:.2f} | una llamada cada "
+                "{seg:g}s | {n} modelos".format(
+                    max=strategy_config.tope_compra(),
+                    min=strategy_config.ganancia_minima(),
+                    rate=strategy_config.factoring_rate(),
+                    seg=strategy_config.segundos_entre_llamadas(),
+                    n=len(strategy_config.modelos()),
+                )
+            )
+        else:
+            _log("Parametros vivos: sin overrides; se usan los defaults de "
+                 "config.py")
+    except Exception as _e:
+        _log(f"No se pudieron recargar los parametros vivos ({_e}); "
+             f"siguen los defaults")
+
+    # Fase 20: los modelos inhabilitados son ESTADO DEL BARRIDO, no del
+    # proceso. Un 400/404 significa "este modelo no sirve para esta
+    # peticion", y eso se vuelve a comprobar en el siguiente barrido:
+    # dejarlo marcado para siempre convertiria un modelo mal configurado
+    # un martes en un modelo fuera de servicio el resto del mes.
+    #
+    # Se limpia AQUI y no en cada intento, asi que dentro de un barrido la
+    # regla sigue siendo la de siempre: el 400/404 se marca y la cadena
+    # pasa de inmediato al siguiente modelo sin reintentar en bucle.
+    try:
+        gemini_conn.limpiar_modelos_invalidos()
+    except Exception as _e:
+        _log(f"No se pudieron olvidar los modelos invalidos ({_e})")
     dias = dias or config.DIAS_DE_VENTANA
     # Si alguien usa el scanner sin pasar por main(), las tablas pueden no
     # existir. Es idempotente y barato, asi que se asegura aqui.
@@ -783,6 +827,8 @@ def escanear(chat_id: str, dias: int | None = None, progreso=None) -> dict:
     # Puntuar y quedarse con las mejores
     puntuadas = []
     descartados_por_valor = 0
+    descartados_estructura = 0
+    _estructura_por_motivo: dict[str, int] = {}
     for opp in candidatas:
         desc = descripciones.get(opp["noticeId"], "")
         puntos, motivos = filters.puntuar(opp, desc)
@@ -812,12 +858,40 @@ def escanear(chat_id: str, dias: int | None = None, progreso=None) -> dict:
                     _embudo_puntaje(motivos)
                     continue
 
+        # Fase 20: pre-filtro de ESTRUCTURA, tambien AQUI y tambien antes
+        # de gastar una sola llamada a Gemini. El contrato marco (IDIQ,
+        # BPA, Multiple Award, Requirements) y la evaluacion no por precio
+        # (Best Value Trade-Off) no son el negocio: el cliente compra
+        # producto comercial puntual, no un contenedor multi-anio del que
+        # nunca se sabe que va a tocar.
+        #
+        # Se mira noticeType/evaluationMethod y la DESCRIPCION, nunca el
+        # titulo: el titulo es lo que el comprador escribio, y un titulo
+        # real que empieza por "6640 - WSNC IDIQ ..." no es prueba de nada
+        # (test_cots.py:126 lo dice con un caso real).
+        motivo_estructura = strategy_config.rechazo_estructura(opp, desc)
+        if motivo_estructura:
+            descartados_estructura += 1
+            _estructura_por_motivo[motivo_estructura] = \
+                _estructura_por_motivo.get(motivo_estructura, 0) + 1
+            sumar("estructura")
+            _contar_descarte([f"-100 veto: {motivo_estructura}"],
+                             opp.get("noticeId", ""), opp)
+            store.marcar(opp["noticeId"], opp.get("title", ""),
+                         viable=False, puntaje=puntos)
+            continue
+
         # El tope de USD se aplica AQUI, con los datos que ya tenemos, para no
         # gastar una de las 10 llamadas diarias en un contrato que dice
         # "Not to Exceed USD 350,000".
+        #
+        # Fase 20: el tope es VIVO (MAX_SAP_AMOUNT) y se recarga en cada
+        # barrido. El default sigue siendo config.TOPE_USD, asi que sin
+        # overrides el corte es exactamente el de siempre.
+        tope_vivo = strategy_config.tope_compra()
         valor, fragmento = filters.valor_declarado(desc)
         if valor is not None:
-            if valor > config.TOPE_USD:
+            if valor > tope_vivo:
                 descartados_por_valor += 1
                 sumar("valor")
                 store.marcar(opp["noticeId"], opp.get("title", ""), viable=False, puntaje=puntos)
@@ -835,7 +909,18 @@ def escanear(chat_id: str, dias: int | None = None, progreso=None) -> dict:
     if descartados_por_valor:
         _log(
             f"{descartados_por_valor} descartados por el rango de USD "
-            f"({config.MIN_USD:,.0f}-{config.TOPE_USD:,.0f}) sin gastar Gemini"
+            f"({config.MIN_USD:,.0f}-{tope_vivo:,.0f}) sin gastar Gemini"
+        )
+    # Fase 20: contador por rubro de los descartes de estructura. Sin
+    # esto el numero solo decia "algo se cayo aqui"; con el desglose se
+    # ve si estan cayendo los IDIQ de siempre o si una palabra nueva se
+    # esta comiendo avisos que deberian pasar.
+    if descartados_estructura:
+        _log(
+            f"{descartados_estructura} descartados por estructura de "
+            f"contrato sin gastar Gemini: "
+            + ", ".join(f"{k} x{v}" for k, v in
+                        sorted(_estructura_por_motivo.items()))
         )
 
     puntuadas.sort(key=lambda x: x[0], reverse=True)
@@ -1022,7 +1107,12 @@ def escanear(chat_id: str, dias: int | None = None, progreso=None) -> dict:
                 continuar=_continuar if continuar is None else continuar,
                 degradado=degradado,
                 puntos=puntos)
-            time.sleep(config.GEMINI_PAUSA_SEG)
+            # Fase 20: el intervalo es VIVO, se recarga en cada barrido
+            # (GEMINI_INTERVAL_SECONDS). El respaldo sigue siendo
+            # config.GEMINI_PAUSA_SEG, que es el default y el valor que
+            # fija test_fase5: sin overrides el numero es el de siempre.
+            time.sleep(strategy_config.obtener(
+                "GEMINI_INTERVAL_SECONDS", config.GEMINI_PAUSA_SEG))
             return r
 
     with ThreadPoolExecutor(max_workers=max(1, config.GEMINI_WORKERS)) as pool:

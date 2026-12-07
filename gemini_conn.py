@@ -87,6 +87,7 @@ depender de una configuracion que otro dia alguien cambia y nadie comprueba.
 """
 import logging
 import os
+import random
 import re
 import threading
 import time
@@ -106,6 +107,31 @@ MAX_INTENTOS = 3           # El encargo: tres.
 # que simula seis modelos caidos tardaria 900s con la espera clavada.
 ESPERA_BASE = float(getattr(config, "GEMINI_ESPERA_BACKOFF_SEG", 2) or 2)
 TIMEOUT_MS = 15_000        # El encargo: 15 segundos por peticion.
+
+
+def _backoff(intento: int) -> float:
+    """
+    La espera de la escalera 2s -> 4s -> 8s, con jitter si esta activado.
+
+    Fase 20: el jitter reparte los avisos que chocan con el mismo 503 para
+    que no se despierten todos a la vez y no se vuelvan a pegar en la misma
+    pared. Por defecto GEMINI_BACKOFF_JITTER es 0.0 y el resultado es
+    EXACTAMENTE la escalera de siempre, que es lo que fijan las suites
+    (test_fase5.py:205/219/227 exigen [2.0, 4.0, 8.0]). Con 0.25 el primer
+    escalon sale entre 1,5s y 2,5s en vez de clavado en 2,0s.
+
+    Nunca lanza: una configuracion ilegible se comporta como jitter=0,
+    que es la escalera de antes.
+    """
+    espera = ESPERA_BASE * (2 ** (intento - 1))
+    try:
+        jitter = float(getattr(config, "GEMINI_BACKOFF_JITTER", 0.0) or 0.0)
+    except Exception:
+        return espera
+    if jitter <= 0:
+        return espera
+    jitter = min(jitter, 1.0)
+    return max(0.0, espera * (1.0 + random.uniform(-jitter, jitter)))
 
 
 def _marca() -> str:
@@ -1085,7 +1111,7 @@ def consultar_gemini_con_fallback(prompt: str, contrato: str = "", *,
                             raise ErrorDeCadena(
                                 "cortacircuito antes de la espera del 429",
                                 eventos, ultimo)
-                        espera = ESPERA_BASE * (2 ** (intento - 1))
+                        espera = _backoff(intento)
                         _log_reintento_429(contrato, intento, espera,
                                            max_intentos)
                         try:
@@ -1125,7 +1151,7 @@ def consultar_gemini_con_fallback(prompt: str, contrato: str = "", *,
                         raise ErrorDeCadena(
                             "cortocircuito antes de la espera", eventos,
                             ultimo)
-                    espera = ESPERA_BASE * (2 ** (intento - 1))
+                    espera = _backoff(intento)
                     log.warning(
                         "%s [WARNING] Error 503 detectado en Solicitud [%s]. "
                         "Aplicando backoff exponencial. Intento %s/%s.",

@@ -565,6 +565,21 @@ MAX_REINTENTOS = _int("MAX_REINTENTOS", 3)
 # el modulo, una prueba que simula seis modelos caidos se comia 900s y colgaba.
 GEMINI_ESPERA_BACKOFF_SEG = float(os.getenv("GEMINI_ESPERA_BACKOFF_SEG", "2"))
 
+# Jitter del backoff:0.0 (APAGADO) a 1.0.
+#
+# Cuando es > 0, cada espera se multiplica por un factor aleatorio dentro
+# de [1 - jitter, 1 + jitter], de modo que varios avisos que chocan con el
+# mismo 503 no se despierten todos a la vez y no se vuelvan a pegar en la
+# misma pared. Es el "2s, 5s, 10s" del encargo: misma escalera, con el
+# escalon medio movido.
+#
+# POR QUE EMPIEZA EN 0: las suites fijan la escalera EXACTA
+# (test_fase5.py:205/219/227 exigen ESPERAS == [2.0, 4.0, 8.0]). Un jitter
+# activo por defecto los pondria en rojo, y la compatibilidad hacia atras
+# manda sobre el jitter. Se activa poniendo GEMINI_BACKOFF_JITTER=0.25 en
+# el entorno o en strategy_params.json.
+GEMINI_BACKOFF_JITTER = _float("GEMINI_BACKOFF_JITTER", 0.0)
+
 # --- Operacion ---
 # Dos barridos al dia. Cada uno gasta como 1/12 del presupuesto diario, asi
 # que la cuota se reparte sin que un fallo te deje medio dia sin nada.

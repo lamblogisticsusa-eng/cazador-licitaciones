@@ -1,0 +1,17 @@
+{
+  "_comentario": "Plantilla de parametros operativos vivos de Kyomoto (Fase 20). Copia este fichero a strategy_params.json para usarlo: mientras solo exista este .example, el programa sigue con los defaults de config.py y NO cambia nada. Orden de precedencia: variable de entorno > strategy_params.json > default.",
+
+  "MAX_SAP_AMOUNT": 250000,
+  "MIN_NET_PROFIT": 8000,
+  "FACTORING_RATE": 0.035,
+  "GEMINI_INTERVAL_SECONDS": 8,
+
+  "_GEMINI_MODELS": "Lista ordenada de modelos, en una sola linea separada por comas. Se valida al arrancar el barrido: sin duplicados, sin vacios y sin nombres experimentales o que no existan. Si el valor no vale, se descarta entero y se sigue la cadena por defecto (la que esta medida en config.py).",
+  "GEMINI_MODELS": "gemini-3.6-flash,gemini-3.5-flash-lite,gemini-3.8-flash,gemini-flash-latest,gemini-3.6-flash-lite,gemini-3.7-flash",
+
+  "_EXCLUSION_MARCO": "Contratos marco y evaluacion no por precio. Se comprueba en noticeType/evaluationMethod y en la DESCRIPCION, nunca en el titulo suelto. REQUIREMENTS solo se mira como tipo de aviso: en texto libre descartaria la mitad de los avisos legitimos.",
+  "EXCLUSION_MARCO": "IDIQ,MULTIPLE AWARD,BPA,REQUIREMENTS,BEST VALUE,TRADE-OFF,PEL",
+
+  "_EXCLUSION_ALTA_FRICCION": "Clausulas que convierten un producto comercial en un programa de desarrollo. Se comprueban en descripcion y texto del pliego, con limites de palabra.",
+  "EXCLUSION_ALTA_FRICCION": "FFL,FEL,ITAR,FIRST ARTICLE,IUID,MULTI-PLANOS"
+}

@@ -543,8 +543,23 @@ def _construir_prompt(opp: dict, descripcion: str, lugar: str,
     # adjuntos y el historial son anadidos, no cambios de forma.
     adjuntos_txt = _bloque_adjuntos(corpus)
     precios_txt = _bloque_precios(precios)
+    # Fase 20: los parametros vigentes viajan DENTRO del prompt para que el
+    # diagnostico del modelo sea coherente con el corte que aplica el
+    # codigo. El corte y el calculo financiero siguen siendo de Python:
+    # aqui solo se le dicen al modelo que numeros mandan, para que no
+    # apruebe lo que el codigo va a descartar.
+    #
+    # Si el modulo no esta disponible o revienta, el bloque sale vacio y el
+    # prompt es EXACTAMENTE el de antes: el bloque es un anadido, no una
+    # dependencia, y un fallo aqui no puede dejar a un aviso sin analizar.
+    try:
+        import strategy_config
+        params_txt = strategy_config.bloque_prompt()
+    except Exception:
+        params_txt = ""
     return f"""
 Eres Kyomoto, analista senior de abastecimiento del gobierno de EE.UU.
+{params_txt}
 Evalua esta oportunidad de CONTRATACION DE PRODUCTOS FISICOS para mi cliente:
 una empresa unipersonal en CHILE que compra en Estados Unidos y despacha
 directamente al destino de entrega. NO realiza instalaciones,
