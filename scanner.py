@@ -516,21 +516,48 @@ def _pasa_el_bloqueo(item) -> bool:
     return not motivo
 
 
+def _pasa_el_score(item) -> bool:
+    """
+    ¿Este par (puntos, analisis) alcanza TELEGRAM_MIN_SCORE? (Fase 21)
+
+    Misma filosofia que `_pasa_el_bloqueo`: solo se corta cuando el dato
+    EXISTE y no llega. Sin `diagnostico`, sin clave `score` o con un valor
+    ilegible se pasa, porque no poder leer un dato que aun no existe no
+    puede ser motivo de silenciar un aviso. Umbral en 0 o negativo apaga
+    la puerta y vuelve al comportamiento anterior.
+    """
+    try:
+        a = item[1]
+        diag = (a or {}).get("diagnostico")
+        if not isinstance(diag, dict) or "score" not in diag:
+            return True
+        bruto = diag.get("score")
+        if isinstance(bruto, bool) or not isinstance(bruto, (int, float)):
+            return True
+        umbral = int(getattr(config, "TELEGRAM_MIN_SCORE", 0) or 0)
+    except Exception:
+        return False
+    if umbral <= 0:
+        return True
+    return int(bruto) >= umbral
+
+
 def filtrar_notificables(viables: list) -> list:
     """
     Los avisos que SI pueden salir a Telegram (Fase 13).
 
     `viables` es lo que dicto la IA. Esto devuelve los que ademas pasan el
-    bloqueo duro, en el MISMO orden, para que el recorte posterior a
-    MAX_NOTIFICACIONES siga eligiendo por margen neto entre los que
-    realmente se pueden notificar.
+    bloqueo duro Y el umbral de score (Fase 21), en el MISMO orden, para
+    que el recorte posterior a MAX_NOTIFICACIONES siga eligiendo por margen
+    neto entre los que realmente se pueden notificar.
 
     Por que el filtro va ANTES de recortar y no en el bucle de envio: si
     va despues, un lote de bloqueados se come los cupos de notificacion y
     avisos sanos se quedan sin mandar sin que el tope lo diga. Un aviso
     bloqueado no ocupa plaza.
     """
-    return [item for item in viables if _pasa_el_bloqueo(item)]
+    return [item for item in viables
+            if _pasa_el_bloqueo(item) and _pasa_el_score(item)]
 
 
 # ------------------------------------------------- CAUSA DEL FALLO DE IA
@@ -829,8 +856,31 @@ def escanear(chat_id: str, dias: int | None = None, progreso=None) -> dict:
     descartados_por_valor = 0
     descartados_estructura = 0
     _estructura_por_motivo: dict[str, int] = {}
+    _excluido_por_etiqueta: dict[str, int] = {}
     for opp in candidatas:
         desc = descripciones.get(opp["noticeId"], "")
+
+        # Fase 21: pre-filtro de INGESTA. Va ANTES de puntuar y, sobre
+        # todo, ANTES de gastar una llamada a Gemini: un aviso reservado
+        # a SDVOSB o con obra civil no merece ni la descarga del pliego.
+        #
+        # Se cuenta en el tramo `puntaje` a proposito: es donde ya caian
+        # estos avisos (filters.puntuar los mandaba a 0 puntos), y abrir
+        # un tramo nuevo romperia la identidad
+        # `rechazos + puntuales == traidas` que comprueba test_fase10.
+        # Lo que si es nuevo es la ETIQUETA, que es lo que se necesita
+        # para ver si esta cayendo un set-aside o una palabra de servicio.
+        etiqueta_excl, motivo_excl = filters.exclusion_ingesta(opp, desc)
+        if etiqueta_excl:
+            sumar("puntaje")
+            _excluido_por_etiqueta[etiqueta_excl] = \
+                _excluido_por_etiqueta.get(etiqueta_excl, 0) + 1
+            _contar_descarte([f"-100 veto: {etiqueta_excl}: {motivo_excl}"],
+                             opp.get("noticeId", ""), opp)
+            store.marcar(opp["noticeId"], opp.get("title", ""),
+                         viable=False, puntaje=0)
+            continue
+
         puntos, motivos = filters.puntuar(opp, desc)
         if puntos < config.PUNTAJE_MINIMO:
             _contar_descarte(motivos, opp.get("noticeId", ""), opp)
@@ -921,6 +971,17 @@ def escanear(chat_id: str, dias: int | None = None, progreso=None) -> dict:
             f"contrato sin gastar Gemini: "
             + ", ".join(f"{k} x{v}" for k, v in
                         sorted(_estructura_por_motivo.items()))
+        )
+    # Fase 21: desglose de la ingesta legal/fisica, por la misma razon
+    # que el de estructura. Sin el numero por rubro, "12 fuera" no dice si
+    # estan cayendo los set-aside de siempre o una palabra nueva.
+    if _excluido_por_etiqueta:
+        _total_excl = sum(_excluido_por_etiqueta.values())
+        _log(
+            f"{_total_excl} descartados en ingesta (legal/fisico) sin "
+            "gastar Gemini: "
+            + ", ".join(f"{k} x{v}" for k, v in
+                        sorted(_excluido_por_etiqueta.items()))
         )
 
     puntuadas.sort(key=lambda x: x[0], reverse=True)

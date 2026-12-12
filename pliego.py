@@ -500,3 +500,297 @@ def pliego_data(notice_id, opp=None, descripcion: str = "",
         "pdf_chars": int(pdf.get("pdf_chars") or 0),
         "pdf_tope": int(pdf.get("pdf_tope") or tope),
     }
+
+
+# ---------------------------------------------------------------------------
+# Fase 21: extraccion ejecutiva - "cotizar en 2 minutos"
+#
+# `pliego_data` NO se toca: su conjunto de claves esta fijado por la suite
+# (test_diamond_engine comprueba `set(p) == claves`), asi que lo nuevo va
+# en funciones aparte que cualquiera puede llamar sobre el texto que ya
+# tiene. Quien necesite el paquete completo llama a pliego_data; quien
+# solo quiera montar la cotizacion, a extraccion_ejecutiva.
+# ---------------------------------------------------------------------------
+_RE_ITEM_CLIN = re.compile(
+    r"^\s*(?:CLIN\s*[:\-]?\s*|LINE\s+ITEM\s*#?\s*|ITEM\s*#?\s*)"
+    r"(\d{3,4})\s*[|\-–—:]?\s*(.+?)\s*$", re.I | re.M)
+_RE_CANTIDAD = re.compile(
+    r"\s(\d{1,5})\s*(EA|BX|BOX|PK|PKG|PKGS|CT|SET|LOT|PCS|PIECE|PIECES|"
+    r"UNITS?|RL|DR|CY|GL|LT|LB|FT|IN|YD)\b\.?\s*$", re.I)
+_RE_PN = re.compile(r"\bp\s*/\s*n\.?\s*[:\-]?\s*([A-Z0-9][A-Z0-9\-/\.]{2,})",
+                    re.I)
+_RE_MFR = re.compile(r"\bmfr\.?\s*[:\-]?\s*([A-Z0-9][A-Z0-9 \-\.]{2,40})",
+                     re.I)
+_RE_MODELO = re.compile(r"\bmodel\s*(?:no|number)?\.?\s*[:\-]?\s*"
+                        r"([A-Z0-9][A-Z0-9\-/\.]{1,30})", re.I)
+_RE_NSN = re.compile(r"\b(\d{4}-\d{2}-\d{3}-\d{4})\b")
+_RE_ZIP = re.compile(r"\b(\d{5}(?:-\d{4})?)\b")
+# Un ZIP declarado a pelo ("ZIP: 87102") si lo hay, que es el unico que
+# se acepta sin ciudad al lado: el primer `\d{5}` del texto suele ser un
+# P/N o un NSN, y de ahi salian codigos postales inventados.
+_RE_ZIP_DECLARADO = re.compile(r"\bZIP\s*(?:code)?\s*[:\-]?\s*"
+                               r"(\d{5}(?:-\d{4})?)", re.I)
+_RE_FOB = re.compile(r"\bFOB\s+(Destination|Origin)\b", re.I)
+# La frase de envio, que es la UNICA fuente fiable del destino. Un pliego
+# esta lleno de "Ciudad, ST" citados en tablas y de codigos de parte con
+# letras y digitos pegados; leer el destino de cualquier coincidencia del
+# texto entero daba ciudades inventadas ("ARO. FOB Destination. Ship to
+# Albuquerque").
+_RE_ENVIO_A = re.compile(
+    r"(?:ship(?:ping)?|deliver(?:y)?)\s+(?:to|at)\s+[:\-]?\s*"
+    r"([A-Z][A-Za-z\.\- ]{2,70})"
+    r"|(?:destination|address|fob\s+point|ship[- ]to)\s*[:\-]\s+"
+    r"([A-Z][A-Za-z\.\- ]{2,70})", re.I)
+# "Ciudad, ST" con el ZIP opcional detras, dentro del MISMO trozo.
+# El `\b` detras de las dos letras NO es adornante: sin el, "Gasket set,
+# NSN 4820-..." se leia como la ciudad "Gasket set" en el estado "NS".
+_RE_DESTINO = re.compile(
+    r"\b([A-Z][A-Za-z\- ]{2,40}),\s*([A-Z]{2})\b\s*"
+    r"(?:(\d{5}(?:-\d{4})?)\b)?")
+_RE_LIMPIA_CIUDAD = re.compile(
+    r"^(?:ship(?:ping)?\s+to|deliver(?:y)?\s+to|destination|address|at)\s+",
+    re.I)
+_RE_CIERRE = re.compile(
+    r"(?:response\s+deadline|offers?\s+(?:due|must\s+be\s+received)|"
+    r"closing\s+date|submission\s+deadline|quote\s+due)\s*[:\-]?\s*"
+    r"([^\n\r|]{5,80})", re.I)
+_RE_ENTREGA_DIAS = re.compile(
+    r"\b(\d{1,3})\s*(?:calendar\s+|working\s+)?days?\s*"
+    r"(?:ARO|after\s+receipt(?:\s+of\s+order)?)", re.I)
+_RE_ENTREGA_PLAZO = re.compile(
+    r"(?:delivery|deliver|shipment|ship(?:ping)?)\s+(?:within|in|after)\s+"
+    r"(\d{1,3})\s*(?:calendar\s+|working\s+)?days?", re.I)
+
+# Alertas que cambian la cotizacion de golpe.
+_RE_ALERTAS: tuple[tuple[str, re.Pattern], ...] = (
+    ("ALL OR NONE", re.compile(r"\ball\s+or\s+none\b", re.I)),
+    ("MIL-STD", re.compile(r"\bMIL-STD-\d+", re.I)),
+    ("BRAND NAME OR EQUAL", re.compile(r"brand[\s-]*name\s+or\s+equal", re.I)),
+    ("MUESTRAS OBLIGATORIAS", re.compile(
+        r"\bsamples?\s+(?:must|shall|are|is)?\s*(?:be\s+)?"
+        r"(?:submitted|required|provided)\b", re.I)),
+    ("FOB ORIGIN", re.compile(r"\bFOB\s+Origin\b", re.I)),
+    ("FIRST ARTICLE", re.compile(r"\bfirst\s+article\b", re.I)),
+    ("UNIDAD MINIMA / SIN CANTIDAD", re.compile(
+        r"\b(?:as\s+required|as\s+needed|indefinite\s+quantity)\b", re.I)),
+)
+
+
+def items_limpios(texto: str) -> list[dict]:
+    """
+    Los items del pliego, uno por linea, con QTY, unidad e identificadores.
+
+    Nunca lanza y siempre devuelve lista: un pliego sin CLIN no es un
+    error, es un pliego que hay que leer a mano, y la diferencia entre
+    `[]` y una excepcion es la diferencia entre una cotizacion tardia y
+    un barrido caido.
+    """
+    cuerpo = str(texto or "")
+    if not cuerpo.strip():
+        return []
+    items: list[dict] = []
+    vistos: set = set()
+    for m in _RE_ITEM_CLIN.finditer(cuerpo):
+        clin = m.group(1)
+        resto = m.group(2) or ""
+        if not resto.strip() or clin in vistos:
+            continue
+        vistos.add(clin)
+        qty = None
+        unidad = ""
+        mq = _RE_CANTIDAD.search(resto)
+        if mq:
+            try:
+                qty = int(mq.group(1))
+            except (TypeError, ValueError):
+                qty = None
+            unidad = (mq.group(2) or "").upper()
+            descripcion = resto[:mq.start()].strip(" |,-–—")
+        else:
+            descripcion = resto.strip(" |,-–—")
+        items.append({
+            "clin": clin,
+            "descripcion": _corta(descripcion, 160),
+            "qty": qty,
+            "unidad": unidad,
+            "identificadores": _identificadores(descripcion),
+        })
+    return items
+
+
+def _identificadores(texto: str) -> dict:
+    """P/N, MFR, NSN y modelo que aparecen en la descripcion de un item."""
+    cuerpo = str(texto or "")
+    salida = {"P/N": "", "MFR": "", "NSN": "", "Modelo": ""}
+    if not cuerpo:
+        return salida
+    mp = _RE_PN.search(cuerpo)
+    if mp:
+        salida["P/N"] = mp.group(1).strip(" .,;")
+    mm = _RE_MFR.search(cuerpo)
+    if mm:
+        salida["MFR"] = mm.group(1).strip(" .,;")
+    mn = _RE_NSN.search(cuerpo)
+    if mn:
+        salida["NSN"] = mn.group(1)
+    mo = _RE_MODELO.search(cuerpo)
+    if mo:
+        salida["Modelo"] = mo.group(1).strip(" .,;")
+    return {k: v for k, v in salida.items() if v}
+
+
+def _corta(texto: str, tope: int) -> str:
+    """Una linea corta y sin saltos, para que la ficha no se rompa."""
+    plano = " ".join(str(texto or "").split())
+    if len(plano) <= tope:
+        return plano
+    return plano[: max(0, tope - 3)].rstrip() + "..."
+
+
+def logistica_entrega(texto: str) -> dict:
+    """Ciudad, estado, ZIP y termino de envio (FOB Destination/Origin).
+
+    El destino se lee de la FRASE de envio primero y solo luego del texto
+    entero: el primer `\d{5}` de un pliego suele ser un P/N, y el primer
+    "Ciudad, ST" suele ser una cita dentro de una tabla.
+    """
+    cuerpo = str(texto or "")
+    salida = {"ciudad": "", "estado": "", "zip": "", "fob": ""}
+    if not cuerpo:
+        return salida
+
+    m_envio = _RE_ENVIO_A.search(cuerpo)
+    fragmento = ""
+    if m_envio:
+        fragmento = m_envio.group(1) or m_envio.group(2) or ""
+
+    for base in ([fragmento] if fragmento else []) + [cuerpo]:
+        mc = _RE_DESTINO.search(base)
+        if not mc:
+            continue
+        ciudad = _RE_LIMPIA_CIUDAD.sub("", mc.group(1)).strip(" .,-")
+        if len(ciudad) < 3:
+            continue
+        salida["ciudad"] = _corta(ciudad, 40)
+        salida["estado"] = mc.group(2)
+        if mc.group(3):
+            salida["zip"] = mc.group(3)
+        break
+
+    if not salida["zip"]:
+        mz = _RE_ZIP_DECLARADO.search(cuerpo)
+        if mz:
+            salida["zip"] = mz.group(1)
+
+    mf = _RE_FOB.search(cuerpo)
+    if mf:
+        salida["fob"] = mf.group(1).capitalize()
+    return salida
+
+
+def tiempos_entrega(texto: str) -> dict:
+    """Cierre exacto y plazo de entrega, en una forma que se copia."""
+    cuerpo = str(texto or "")
+    salida = {"cierre": "", "entrega_dias": None, "entrega_texto": ""}
+    if not cuerpo:
+        return salida
+    mc = _RE_CIERRE.search(cuerpo)
+    if mc:
+        salida["cierre"] = _corta(mc.group(1), 90)
+    ma = _RE_ENTREGA_DIAS.search(cuerpo) or _RE_ENTREGA_PLAZO.search(cuerpo)
+    if ma:
+        try:
+            dias = int(ma.group(1))
+        except (TypeError, ValueError):
+            dias = None
+        if dias and dias > 0:
+            salida["entrega_dias"] = dias
+            salida["entrega_texto"] = f"{dias} dias ARO"
+    return salida
+
+
+def alertas_rapidas(texto: str) -> list[str]:
+    """Lo que cambia la cotizacion de golpe: all-or-none, MIL-STD, FOB..."""
+    cuerpo = str(texto or "")
+    if not cuerpo:
+        return []
+    return [nombre for nombre, patron in _RE_ALERTAS if patron.search(cuerpo)]
+
+
+def extraccion_ejecutiva(texto: str, contexto: dict | None = None) -> dict:
+    """
+    El paquete para cotizar en dos minutos, ya estructurado.
+
+        items        CLIN, descripcion corta, QTY, unidad e identificadores
+        logistica    ciudad, estado, ZIP y FOB Destination/Origin
+        tiempos      cierre exacto y plazo de entrega en dias ARO
+        alertas      all-or-none, MIL-STD, muestras, FOB Origin, First Article
+        resumen      una linea para pegar en el correo al distribuidor
+
+    `contexto` es opcional y solo aporta lo que no esta en el texto
+    (titulo, fecha de cierre ya formateada); si no se pasa, se lee todo
+    del texto. Nunca lanza: es la funcion que se llama justo antes de
+    escribir al distribuidor, y no puede caerse ahi.
+    """
+    try:
+        ctx = contexto if isinstance(contexto, dict) else {}
+        cuerpo = str(texto or "")
+        items = items_limpios(cuerpo)
+        logi = logistica_entrega(cuerpo)
+        tie = tiempos_entrega(cuerpo)
+        aler = alertas_rapidas(cuerpo)
+
+        # El cierre escrito a mano manda sobre el leido del texto: una
+        # fecha que ya viene formateada no se "mejora" releyendola.
+        cierre = _corta(str(ctx.get("cierre") or tie["cierre"]), 90)
+        tie["cierre"] = cierre
+
+        if not logi["ciudad"] and ctx.get("destino"):
+            logi["ciudad"] = _corta(str(ctx["destino"]), 40)
+        if not logi["zip"] and ctx.get("zip"):
+            logi["zip"] = str(ctx["zip"]).strip()[:10]
+
+        return {
+            "items": items,
+            "logistica": logi,
+            "tiempos": tie,
+            "alertas": aler,
+            "resumen": _resumen_cotizacion(items, logi, tie, aler),
+        }
+    except Exception as e:                       # pragma: no cover
+        log.warning("pliego: la extraccion ejecutiva fallo (%s); sale vacia",
+                    e)
+        return {"items": [], "logistica": {"ciudad": "", "estado": "",
+                                           "zip": "", "fob": ""},
+                "tiempos": {"cierre": "", "entrega_dias": None,
+                            "entrega_texto": ""},
+                "alertas": [], "resumen": ""}
+
+
+def _resumen_cotizacion(items: list, logi: dict, tie: dict,
+                        aler: list) -> str:
+    """Una linea: que, cuantas piezas, a donde y para cuando."""
+    partes: list[str] = []
+    if items:
+        total = sum(1 for i in items if i.get("qty"))
+        piezas = sum(int(i.get("qty") or 0) for i in items)
+        if len(items) == 1:
+            partes.append("1 item")
+        else:
+            partes.append(f"{len(items)} items")
+        if piezas:
+            partes.append(f"{piezas} pzas")
+        elif total:
+            partes.append("QTY en pliego")
+    destino = ", ".join(x for x in (logi.get("ciudad"), logi.get("estado"),
+                                    logi.get("zip")) if x)
+    if destino:
+        partes.append(f"-> {destino}")
+    if tie.get("entrega_texto"):
+        partes.append(tie["entrega_texto"])
+    if tie.get("cierre"):
+        partes.append(f"cierre {tie['cierre']}")
+    if aler:
+        partes.append("!" + ", ".join(aler[:3]))
+    return " | ".join(partes)
+

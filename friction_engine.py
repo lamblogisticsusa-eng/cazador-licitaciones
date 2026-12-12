@@ -105,6 +105,65 @@ BONUS_HISTORIAL = 6
 PENALIZACION_CIERRA_PRONTO = -15
 PENALIZACION_FUERA_DEL_FOCO = -10
 
+# --- Fase 21: la capa COTS (cotizar rapido) ---
+#
+# Tope del bonus COTS, y va APARTE de TOPE_BONUS por la misma razon que
+# existe TOPE_BONUS: sin techo un aviso con cinco senales buenas borraria
+# cualquier penalizacion. Pero si comparte el techo con el bonus clasico
+# no hace nada, porque agencia civil (8) + set-aside (8) + unidad simple
+# (8) ya llegan a 24 en el aviso bueno de siempre.
+TOPE_BONUS_COTS = 40
+
+# CLIN / line item. "CLIN 0001", "CLIN: 0002", "Line Item #3".
+_RE_CLIN = re.compile(r"\bCLIN\s*[:\-]?\s*(\d{3,4})\b", re.I)
+_RE_LINE_ITEM = re.compile(r"\bline\s+item\s*#?\s*(\d{1,4})\b", re.I)
+
+# Cantidad unitaria: "50 EA", "4 BX", "10 PCS".
+_RE_QTY = re.compile(
+    r"\b(\d{1,5})\s*(?:EA|BX|BOX|PKG|PKGS|LOT|SET|PCS|PIECES?|UNITS?)\b",
+    re.I)
+
+# Kit heterogeneo: "kit of 11 pieces" o "11-piece kit". Dos alternativas
+# con el numero en distinto grupo, de ahi el `group(1) or group(2)`.
+_RE_KIT_PIEZAS = re.compile(
+    r"\bkit\b[^.;\n]{0,60}?\b(\d{1,3})\s*(?:pcs|pieces|piezas|components?)\b"
+    r"|\b(\d{1,3})\s*[- ](?:piece|item|part)\s+(?:kit|assembly)\b", re.I)
+
+# Plazo de entrega exigido: "delivery within 30 days" o "30 days ARO".
+# No confundir con "Net 30" (no lleva days) ni con "warranty of 365 days"
+# (no lleva verbo de entrega): por eso el verbo va delante en una
+# alternativa y el ARO detras en la otra.
+_RE_PLAZO_ENTREGA = re.compile(
+    r"(?:delivery|deliver|shipment|ship(?:ping)?|complete|performance)"
+    r"\s+(?:within|in|after|of)?\s*(\d{1,3})\s*"
+    r"(?:calendar\s+|working\s+)?days?\b"
+    r"|\b(\d{1,3})\s*days?\s*(?:ARO|after\s+receipt(?:\s+of\s+order)?)",
+    re.I)
+
+# Los codigos que un distribuidor busca tal cual en Grainger, MSC o
+# McMaster-Carr. Sin ninguno de estos, cotizar es preguntar.
+_RE_IDENTIFICADORES: tuple[tuple[str, re.Pattern], ...] = (
+    ("P/N", re.compile(r"\bp\s*/\s*n\b|\bpart\s*(?:number|no\.?)\b", re.I)),
+    ("MFR", re.compile(r"\bmfr\b|\bmanufacturer(?:'s)?\b", re.I)),
+    ("NSN", re.compile(r"\bnsn\b|\bnational\s+stock\s+number\b"
+                       r"|\b\d{4}-\d{2}-\d{3}-\d{4}\b", re.I)),
+    ("Modelo", re.compile(r"\bmodel\s*(?:number|no\.?)?\b", re.I)),
+    ("Brand Name or Equal",
+     re.compile(r"brand[\s-]*name\s+or\s+equal", re.I)),
+)
+
+# Friccion contractual: muestras antes de saber si compran, o fabricacion
+# a plano/dibujo. Los dos casos en que un reseller no puede decir que si.
+_RE_FRICCION_CONTRACTUAL = re.compile(
+    r"\bsamples?\s+(?:must|shall|will|are|is)?\s*(?:be\s+)?"
+    r"(?:submitted|required|provided|furnished)\b"
+    r"|\bsubmit(?:ted)?\s+samples?\b"
+    r"|pre[- ]award\s+sample"
+    r"|\b(?:build|built|made|fabricat(?:e|ed))\s+(?:to|under)\s+"
+    r"(?:print|drawing|prints?|spec(?:ification)?s?)\b"
+    r"|\bper\s+(?:the\s+)?drawings?\s+and\s+spec(?:ification)?s?\b",
+    re.I)
+
 # Agencias civiles: compran bienes comerciales y no suelen arrastrar los
 # requisitos de calificacion de defensa. Se mira el nombre de la agencia,
 # que ya viene en el aviso, no el texto del pliego.
@@ -372,6 +431,12 @@ class Contexto:
     margen_neto: float | None = None   # margen neto ya con factoring
     historial_favorable: bool | None = None
     hoy: date | None = None
+    # --- Fase 21: los metadatos que premia la capa COTS ---
+    # Van AL FINAL con defecto para que cualquier Contexto() anterior siga
+    # construyendose igual y un registro viejo sin estos campos no cambie
+    # de aspecto.
+    naics: str = ""                    # codigo o prefijo NAICS del aviso
+    psc: str = ""                      # codigo de producto (PSC)
 
 
 @dataclass(frozen=True)
@@ -600,6 +665,213 @@ def _fuera_del_foco(monto) -> bool:
 # ---------------------------------------------------------------------------
 # El motor.
 # ---------------------------------------------------------------------------
+def puntuacion_cots(texto: str, contexto: Contexto | None = None) -> dict:
+    """
+    La capa COTS (Fase 21): que tan rapido se puede cotizar esto.
+
+    Devuelve `{"bonus", "penalizacion", "motivos"}`. Es la UNICA fuente de
+    verdad de la capa: `evaluar` la llama y el resto del sistema puede
+    llamarla aparte para explicar el numero sin tener que reproducir la
+    cuenta.
+
+    Se calcula FUERA de `bonus` y con su propio tope, y no es un detalle:
+    `TOPE_BONUS` (24) ya se come el bonus clasico en cualquier aviso bueno
+    (agencia civil 8 + set-aside 8 + unidad 8 = 24), de modo que meter
+    estas senales ahi dejaria media calibracion sin efecto en el justamente
+    en los avisos que mas interesan.
+
+    Todo es opcional: sin CLIN legible, sin plazo legible y sin NAICS no
+    pasa nada, y el score queda igual que antes de la Fase 21.
+    """
+    ctx = contexto or Contexto()
+    cuerpo = str(texto or "").strip()
+    motivos: list[str] = []
+    if not cuerpo:
+        return {"bonus": 0, "penalizacion": 0, "motivos": []}
+
+    def _suma(campo: str) -> int:
+        try:
+            return int(getattr(config, campo, 0))
+        except (TypeError, ValueError):
+            return 0
+
+    bonus = 0
+    penal = 0
+
+    # --- 1) Identificador comercial exacto: cotizar en cinco minutos ---
+    ids = identificadores_comerciales(cuerpo)
+    if ids:
+        n = _suma("BONUS_IDENTIFICADOR_COMERCIAL")
+        bonus += n
+        motivos.append(f"+{n} identificador comercial ({', '.join(ids[:4])})")
+
+    # --- 2) Simplicidad de paquete ---
+    clins = contar_clins(cuerpo)
+    qty = qty_maximo(cuerpo)
+    if clins == 1 or (clins == 0 and qty is not None and qty <= 5):
+        n = _suma("BONUS_ITEM_UNICO")
+        bonus += n
+        motivos.append(f"+{n} paquete simple ({clins or 1} CLIN, QTY {qty})")
+    elif 2 <= clins <= 4:
+        n = _suma("BONUS_ITEMS_POCOS")
+        bonus += n
+        motivos.append(f"+{n} {clins} items comerciales")
+
+    # --- 3) Complejidad de paquete: el otro lado de la moneda ---
+    piezas = kit_complejo(cuerpo)
+    if clins > 5 or piezas:
+        n = _suma("PENAL_PAQUETE_COMPLEJO")
+        penal += n
+        motivos.append(
+            f"{n} paquete complejo"
+            + (f" ({clins} CLIN)" if clins > 5 else "")
+            + (f" (kit de {piezas} piezas)" if piezas else ""))
+
+    # --- 4) Plazo de entrega: sano premia, extremo castiga ---
+    #
+    # El BONUS solo cuenta cuando el pliego identifica lo que se compra
+    # (CLIN o codigo): "delivery within 30 days" en un aviso sin CLIN ni
+    # P/N es boilerplate de la portada, y premiarlo empujaba a 100 avisos
+    # que no dicen ni que compran ni para cuando. La PENALIZACION en
+    # cambio va siempre: la urgencia duele aunque el pliego no diga que
+    # es, y un castigo nunca puede saturar nada.
+    plazo = dias_entrega_requeridos(cuerpo)
+    if plazo is not None:
+        if plazo < max(1, _suma("DIAS_URGENCIA_MAX")):
+            n = _suma("PENAL_URGENCIA_EXTREMA")
+            penal += n
+            motivos.append(f"{n} urgencia extrema ({plazo} dias)")
+        elif (clins or ids) and plazo >= max(1, _suma("DIAS_LEAD_TIME_MIN")):
+            n = _suma("BONUS_LEAD_TIME_SANO")
+            bonus += n
+            motivos.append(f"+{n} plazo sano ({plazo} dias)")
+
+    # --- 5) NAICS favorable ---
+    if naics_favorable(ctx.naics):
+        n = _suma("BONUS_NAICS_FAVORABLE")
+        bonus += n
+        motivos.append(f"+{n} NAICS {ctx.naics} favorable")
+
+    # --- 6) Friccion contractual ---
+    clausula = friccion_contractual(cuerpo)
+    if clausula:
+        n = _suma("PENAL_FRICCION_CONTRACTUAL")
+        penal += n
+        motivos.append(f"{n} friccion contractual ({clausula})")
+
+    bonus = max(0, min(bonus, TOPE_BONUS_COTS))
+    return {"bonus": bonus, "penalizacion": penal, "motivos": motivos}
+
+
+def identificadores_comerciales(texto: str) -> tuple[str, ...]:
+    """
+    Los codigos que un distribuidor puede buscar tal cual: P/N, MFR, NSN,
+    modelo, Brand Name or Equal. Sin ninguno, cotizar es preguntar.
+    """
+    cuerpo = str(texto or "")
+    if not cuerpo:
+        return ()
+    hallados: list[str] = []
+    for etiqueta, patron in _RE_IDENTIFICADORES:
+        m = patron.search(cuerpo)
+        if m:
+            hallados.append(etiqueta)
+    return tuple(hallados)
+
+
+def contar_clins(texto: str) -> int:
+    """CLIN / line item DISTINTOS que nombra el pliego. 0 si ninguno."""
+    cuerpo = str(texto or "")
+    if not cuerpo:
+        return 0
+    clins = set(_RE_CLIN.findall(cuerpo))
+    clins |= set(_RE_LINE_ITEM.findall(cuerpo))
+    return len(clins)
+
+
+def qty_maximo(texto: str) -> int | None:
+    """La cantidad unitaria mas alta que se lee en el texto, o None."""
+    cuerpo = str(texto or "")
+    if not cuerpo:
+        return None
+    cantidades = [int(x) for x in _RE_QTY.findall(cuerpo)]
+    if not cantidades:
+        return None
+    return max(cantidades)
+
+
+def kit_complejo(texto: str) -> int:
+    """
+    Piezas de un kit heterogeneo, o 0 si no hay kit.
+
+    Es la trampa logistica: un "kit de 11 piezas ceremoniales" no es una
+    compra, es un proyecto con recepcion, conteo y verificacion de piezas.
+    """
+    cuerpo = str(texto or "")
+    if not cuerpo:
+        return 0
+    piezas = 0
+    for m in _RE_KIT_PIEZAS.finditer(cuerpo):
+        bruto = m.group(1) or m.group(2)
+        if not bruto:
+            continue
+        try:
+            piezas = max(piezas, int(bruto))
+        except (TypeError, ValueError):
+            continue
+    if piezas >= max(2, int(getattr(config, "KIT_COMPLEJO_MIN_PIEZAS", 10))):
+        return piezas
+    return 0
+
+
+def dias_entrega_requeridos(texto: str) -> int | None:
+    """
+    Los dias de plazo que el pliego EXIGE, leidos del texto.
+
+    Dos formas, que son las que aparecen de verdad: "delivery within 30
+    days" y "30 days ARO". Devuelve None cuando no hay plazo legible, y
+    None no premia ni castiga: no poder leer el plazo no es lo mismo que
+    pedirlo para ayer.
+    """
+    cuerpo = str(texto or "")
+    if not cuerpo:
+        return None
+    m = _RE_PLAZO_ENTREGA.search(cuerpo)
+    if not m:
+        return None
+    bruto = m.group(1) or m.group(2)
+    try:
+        dias = int(bruto)
+    except (TypeError, ValueError):
+        return None
+    if dias <= 0:
+        return None
+    return dias
+
+
+def naics_favorable(naics: str) -> bool:
+    """¿El NAICS esta en la lista de maquinaria/equipos/suministros?"""
+    valor = str(naics or "").strip()
+    if not valor:
+        return False
+    permitidos = getattr(config, "NAICS_FAVORABLES", ()) or ()
+    return any(valor.startswith(str(p)) for p in permitidos if str(p))
+
+
+def friccion_contractual(texto: str) -> str:
+    """
+    La clausula que obliga a fabricar o a muestras antes de saber si
+    compran. Devuelve la que aparezca, o "".
+    """
+    cuerpo = str(texto or "")
+    if not cuerpo:
+        return ""
+    m = _RE_FRICCION_CONTRACTUAL.search(cuerpo)
+    if not m:
+        return ""
+    return " ".join(m.group(0).split())[:60]
+
+
 def evaluar(texto: str, contexto: Contexto | None = None) -> Diagnostico:
     """
     Juzga un pliego y devuelve el diagnostico. Nunca lanza.
@@ -663,6 +935,13 @@ def evaluar(texto: str, contexto: Contexto | None = None) -> Diagnostico:
         if ctx.historial_favorable:
             bonus += BONUS_HISTORIAL
         score += min(bonus, TOPE_BONUS)
+        # --- Fase 21: la capa COTS ---
+        # Va despues del techo clasico y con el suyo propio, para que un
+        # aviso bueno no se coma estas senales (ver TOPE_BONUS_COTS). El
+        # clamp de 0..100 de abajo sigue mandando: esta capa no puede
+        # empujar el score ni por encima de 100 ni por debajo de 0.
+        cots = puntuacion_cots(cuerpo, ctx)
+        score += cots["bonus"] + cots["penalizacion"]
         if _mora_tiempo(dias):
             score += PENALIZACION_CIERRA_PRONTO
         if _fuera_del_foco(ctx.monto):

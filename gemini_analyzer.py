@@ -1243,6 +1243,8 @@ def _diagnostico(opp: dict, descripcion: str, corpus: str, *,
             monto=monto,
             margen_neto=margen_neto,
             historial_favorable=_historial_favorable(precios),
+            naics=str(a.get("naicsCode") or ""),
+            psc=str(a.get("classificationCode") or ""),
         )
         return friction_engine.evaluar(texto, contexto).a_dict()
     except Exception as e:

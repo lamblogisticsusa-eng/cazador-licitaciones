@@ -1736,6 +1736,54 @@ def _bloque_diagnostico(a: dict) -> list[str]:
     return L
 
 
+def _tipo_paquete(a: dict) -> str:
+    """
+    `1 ÍTEM COTS` o `MULTI-ÍTEM`, para la cabecera de la ficha.
+
+    Se decide con lo que el analisis ya trae y nada mas: si el aviso
+    reporta varios numeros de parte, varios items o un kit, es un paquete
+    heterogeneo. Con un solo codigo (o sin ninguno) se dice UN item, que
+    es lo que hay que poder asumir para cotizar en cinco minutos.
+    """
+    if a.get("multiples_items") or a.get("multi_item") or a.get("kit"):
+        return "MULTI-ÍTEM"
+    for campo in ("numeros_parte", "items"):
+        valor = a.get(campo)
+        if isinstance(valor, (list, tuple)):
+            if len([x for x in valor if str(x).strip()]) > 1:
+                return "MULTI-ÍTEM"
+    return "1 ÍTEM COTS"
+
+
+def _cabecera_score(a: dict) -> list[str]:
+    """
+    `🎯 SCORE: 87/100 | 1 ÍTEM COTS | Total Small Business` (Fase 21).
+
+    Es la linea que se lee en cinco segundos desde el movil antes de
+    decidir si se abre el enlace. VA JUSTO DEBAJO del saludo y encima de
+    todo lo demas: el numero decide, el resto lo confirma.
+
+    SOLO se pinta cuando el diagnostico trae `score`. Un registro guardado
+    antes de la Fase 9, o un analisis al que el motor de friccion no pudo
+    evaluar, no tiene numero que mostrar, y la ausencia de un dato no puede
+    cambiar el aspecto de una ficha que ya funciona: en esos casos se
+    devuelve `[]` y la ficha sale identica a la de siempre.
+    """
+    diag = a.get("diagnostico")
+    if not isinstance(diag, dict):
+        return []
+    bruto = diag.get("score")
+    if isinstance(bruto, bool) or not isinstance(bruto, (int, float)):
+        return []
+    score = int(bruto)
+    if score < 0:
+        return []
+    set_aside = " ".join(str(a.get("set_aside") or "").split()) \
+        or "SIN SET-ASIDE"
+    return [f"🎯 SCORE: <b>{score}/100</b> | {_esc(_tipo_paquete(a))} "
+            f"| {_esc(set_aside[:44])}", ""]
+
+
 def formatear_analisis(a: dict) -> str:
     """
     La ficha, en formato ejecutivo.
@@ -1803,6 +1851,12 @@ def formatear_analisis(a: dict) -> str:
         _SEPARADOR,
         "",
     ]
+
+    # --- Fase 21: la cabecera de SCORE ---
+    # Justo debajo del saludo y encima de todo lo demas: es la unica linea
+    # que decide si el enlace se abre. Vacia cuando no hay score, que es
+    # el caso de los registros antiguos (ver _cabecera_score).
+    L += _cabecera_score(a)
 
     # --- Que es, de quien, y cuanto queda ---
     # La abreviatura va delante del producto para que la linea se escanee de

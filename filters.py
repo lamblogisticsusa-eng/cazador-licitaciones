@@ -237,6 +237,102 @@ def set_aside_permitido(opp: dict) -> tuple[bool, str]:
     return False, valor
 
 
+# ---------------------------------------------------------------------------
+# Fase 21: pre-filtro de INGESTA.
+#
+# Solo lo legal o fisicamente inviable. Todo lo demas sigue puntuando y
+# sigue guardandose en SQLite: el filtro marca y descarta de la ALERTA
+# TEMPRANA, no borra historial, porque sin historial no se puede recalibrar
+# un umbral despues sin haber perdido los datos que lo justificarian.
+# ---------------------------------------------------------------------------
+_RE_FRASES: dict = {}
+
+
+def _patron_frase(frase: str):
+    """
+    La frase como patron con limites de palabra, compilada y cacheada.
+
+    Limites de palabra y no `\b` pelado: `on-site` termina en `-`, y `\b`
+    tras la `e` se cumple tambien dentro de `on-site-removal`, que es otra
+    cosa. `(?<![A-Za-z0-9])` / `(?![A-Za-z0-9])` cortan limpio en ambos
+    lados sin romper los guiones.
+    """
+    p = _RE_FRASES.get(frase)
+    if p is None:
+        p = _re.compile(r"(?<![A-Za-z0-9])" + _re.escape(frase)
+                        + r"(?![A-Za-z0-9])", _re.I)
+        _RE_FRASES[frase] = p
+    return p
+
+
+def exclusion_ingesta(opp: dict, descripcion: str = "") -> tuple[str, str]:
+    """
+    ¿Este aviso se descarta de la alerta temprana, y por que?
+
+    Fase 21. Devuelve `("", "")` cuando el aviso sigue en juego, o
+    `(ETIQUETA, detalle)` cuando no. Dos capas, y las dos son configurables
+    por entorno:
+
+      EXCLUDED_SET_ASIDE   legal: reservado a una certificacion que L.A.M.B.
+                           no posee (8(a), HUBZone, SDVOSB, WOSB, EDWOSB).
+                           Se apoya en `set_aside_permitido`, que es la
+                           misma regla de siempre: no se reimplementa la
+                           lista de permitidos, se etiqueta lo que ya
+                           estaba pasando.
+
+      EXCLUDED_SERVICE     fisico: obra civil, servicio presencial o
+                           fabricacion a medida. `EXCLUDED_SERVICE_KEYWORDS`
+                           trae formulas, no palabras sueltas.
+
+    LA GUARDIA DE PRODUCTO, que es lo que evita el falso positivo caro:
+    si el TITULO nombra producto (`supply`, `valves`, `fasteners`...), el
+    aviso es un suministro que menciona la palabra de pasada y NO se
+    descarta. "Supply of construction materials and fasteners" es PSC 4520
+    y pasa; "Construction of the access road" no nombra producto y cae.
+    hard_reject hace el mismo corte con SERVICIOS_BLOQUEO (formulas, nunca
+    una palabra sola), y las dos capas tienen que fallar del mismo lado.
+    """
+    if not isinstance(opp, dict):
+        return "", ""
+
+    # --- 1) Capa legal: set-aside ---
+    ok_sa, valor_sa = set_aside_permitido(opp)
+    if not ok_sa:
+        return (config.EXCLUDED_SET_ASIDE_TAG,
+                f"set-aside '{valor_sa or '(sin dato)'}' reservado a una "
+                "certificacion que L.A.M.B. no posee")
+
+    # --- 2) Capa fisica: obra / servicio presencial / fabricacion a medida ---
+    if not getattr(config, "EXCLUDED_SERVICE_ACTIVO", False):
+        return "", ""
+    palabras = getattr(config, "EXCLUDED_SERVICE_KEYWORDS", ()) or ()
+    if not palabras:
+        return "", ""
+
+    titulo = _texto(opp.get("title"))
+    cuerpo = (_texto(descripcion)
+              or _texto(opp.get("description_original")))
+    if not titulo and not cuerpo:
+        return "", ""
+
+    # Guardia de producto: un titulo que nombra producto es un suministro.
+    if titulo and _coincide(titulo, config.PALABRAS_PRODUCTO):
+        return "", ""
+
+    combo = f"{titulo} {cuerpo}".strip()
+    for frase in palabras:
+        bruto = str(frase)
+        # `_texto` normaliza: quita guiones y pasa a minusculas, asi que
+        # "on-site" nunca casaria contra "on site installation" si solo se
+        # mira la keyword tal cual. La keyword pasa por la MISMA
+        # normalizacion y se prueba en las dos formas.
+        if (_patron_frase(bruto).search(combo)
+                or _patron_frase(_texto(bruto)).search(combo)):
+            return (config.EXCLUDED_SERVICE_TAG,
+                    f"keyword negativa '{bruto}'")
+    return "", ""
+
+
 def _bypass_aprendido(texto: str) -> str:
     """
     El token de bypass aprendido que aparece en el texto, o "" si ninguno.

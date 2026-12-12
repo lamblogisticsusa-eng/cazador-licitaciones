@@ -72,6 +72,20 @@ def _float(nombre: str, por_defecto: float) -> float:
         return por_defecto
 
 
+def _lista(nombre: str, por_defecto) -> tuple:
+    """
+    Una lista del entorno, separada por comas (Fase 21).
+
+    Si la variable no existe o viene vacia se queda el defecto: un env en
+    blanco no puede apagar una lista de exclusion a medias, porque el
+    resultado seria un barrido sin bloqueos y sin aviso de que los quito.
+    """
+    bruto = os.getenv(nombre, "")
+    if not str(bruto).strip():
+        return tuple(por_defecto)
+    return tuple(x.strip() for x in str(bruto).split(",") if x.strip())
+
+
 # --- Credenciales ---
 # v5.2.2 = blindaje de seguridad: las llaves SOLO viven en variables de entorno
 # del sistema (os.environ). Si existe un fichero local gitignored
@@ -674,6 +688,73 @@ MONTO_SIMPLIFICADO_USD = _float("MONTO_SIMPLIFICADO_USD", 250000.0)
 # Dias de cierre por debajo de los cuales se avisa: no da tiempo a
 # verificar stock, empaque y envio.
 DIAS_MIN_CIERRE = _int("DIAS_MIN_CIERRE", 5)
+
+# ---------------------------------------------------------------------------
+# Fase 21: radar COTS de cotizacion rapida.
+# ---------------------------------------------------------------------------
+#
+# Umbrales del motor de puntuacion (0 a 100) y del pre-filtro de ingesta.
+# Todos son variables de entorno con defecto seguro: sin nada configurado el
+# comportamiento es el de siempre, y cada numero se puede recalibrar sin
+# volver a desplegar.
+
+# Umbral de Telegram. Solo una ficha cuyo SCORE de friccion llega o supera
+# este numero dispara alerta. 0 (o negativo) apaga la puerta y vuelve al
+# comportamiento anterior: notificar todo lo que llegue hasta aqui.
+TELEGRAM_MIN_SCORE = _int("TELEGRAM_MIN_SCORE", 75)
+
+# --- Bonificaciones (+) del score ---
+# Simplicidad de paquete: cotizar un solo CLIN con QTY corto son cinco
+# minutos en el catalogo de un distribuidor, no un proyecto.
+BONUS_ITEM_UNICO = _int("BONUS_ITEM_UNICO", 12)
+# De dos a cuatro items comerciales: se cotiza, pero ya hay que armar una
+# tabla y comprobar que ninguno esta retirado.
+BONUS_ITEMS_POCOS = _int("BONUS_ITEMS_POCOS", 6)
+# Identificador comercial exacto (P/N, MFR, NSN, modelo, Brand Name or
+# Equal): con eso el mayorista busca y contesta, sin preguntar nada.
+BONUS_IDENTIFICADOR_COMERCIAL = _int("BONUS_IDENTIFICADOR_COMERCIAL", 20)
+# NAICS de maquinaria/equipos/herramientas/suministros industriales.
+BONUS_NAICS_FAVORABLE = _int("BONUS_NAICS_FAVORABLE", 6)
+# Plazo de entrega sano: margen real de compra, despacho y transito.
+BONUS_LEAD_TIME_SANO = _int("BONUS_LEAD_TIME_SANO", 8)
+
+# --- Penalizaciones (-) del score ---
+# Negativas a proposito: se SUMAN al score, igual que PENALIZACION_CIERRA_PRONTO.
+PENAL_PAQUETE_COMPLEJO = _int("PENAL_PAQUETE_COMPLEJO", -20)
+PENAL_URGENCIA_EXTREMA = _int("PENAL_URGENCIA_EXTREMA", -15)
+PENAL_FRICCION_CONTRACTUAL = _int("PENAL_FRICCION_CONTRACTUAL", -12)
+
+# Cutoffs del plazo de entrega, en dias.
+DIAS_LEAD_TIME_MIN = _int("DIAS_LEAD_TIME_MIN", 14)
+DIAS_URGENCIA_MAX = _int("DIAS_URGENCIA_MAX", 7)
+# Un kit de 10+ piezas heterogeneas no es una compra, es un proyecto.
+KIT_COMPLEJO_MIN_PIEZAS = _int("KIT_COMPLEJO_MIN_PIEZAS", 10)
+
+# Prefijos NAICS que premiamos: maquinaria (333), herramientas (332),
+# electronicos (334), electricos (335), aeronautica (336), muebles (337),
+# fabricas de componentes (339) y comercio mayorista de suministros (423/424).
+NAICS_FAVORABLES: tuple = _lista("NAICS_FAVORABLES",
+                                 ("332", "333", "334", "335", "336", "337",
+                                  "339", "423", "424"))
+
+# --- Ingesta: exclusion legal / fisica ---
+#
+# Set-aside: L.A.M.B. solo se presenta a Full & Open, Unrestricted y Total
+# Small Business (SBA). Los reservados a 8(a), HUBZone, SDVOSB, WOSB o
+# EDWOSB se marcan EXCLUDED_SET_ASIDE y salen de la alerta temprana; el
+# aviso se guarda igual en SQLite para poder recalibrar sin perder datos.
+# El filtro ya vive en filters.set_aside_permitido via SET_ASIDES_PERMITIDOS.
+EXCLUDED_SET_ASIDE_TAG = "EXCLUDED_SET_ASIDE"
+
+# Servicio presencial / obra civil / fabricacion a medida: se marcan
+# EXCLUDED_SERVICE y se penalizan al maximo. Configurable por entorno.
+EXCLUDED_SERVICE_TAG = "EXCLUDED_SERVICE"
+EXCLUDED_SERVICE_ACTIVO = _bool("EXCLUDED_SERVICE_ACTIVO", True)
+EXCLUDED_SERVICE_KEYWORDS: tuple = _lista(
+    "EXCLUDED_SERVICE_KEYWORDS",
+    ("construction", "on-site", "onsite", "installation", "maintenance",
+     "janitorial", "repair service", "engraving", "ceremonial", "bespoke",
+     "custom fabricated", "build to print", "made to order"))
 
 # Base de la API publica. Se puede apuntar a otro espejo sin tocar codigo,
 # y es lo que usan los tests para no salir de la maquina.
