@@ -29,6 +29,7 @@ import os
 import re
 import sys
 import tempfile
+from datetime import datetime, timedelta, timezone
 
 FALLA = 0
 
@@ -234,7 +235,13 @@ FICHA = {
     "title": "Kits de sellos mecanicos para bomba",
     "agencia": "Department of the Air Force",
     "set_aside": "Total Small Business",
-    "limite": "2026-12-15T17:00:00-05:00",
+    # Fecha RELATIVA a hoy, no escrita a mano. Con "2026-12-15" fija, la
+    # ficha empezo a salir "⚠️ VENCIÓ" el 16-dic-2026 y la comprobacion
+    # de "Vence en" mas abajo reventaba con ValueError: un fixture de
+    # calendario deja de ser un fixture en cuanto pasa la fecha. 30 dias
+    # por delante mantiene la ficha en "Vence en" para siempre.
+    "limite": (datetime.now(timezone.utc) + timedelta(days=30)
+               ).strftime("%Y-%m-%dT%H:%M:%S+00:00"),
     "producto": "Kits de sellos mecanicos para bomba",
     "modelo_especifico": "NSN 5330-01-586-4931",
     "unidad_medida": "KIT",

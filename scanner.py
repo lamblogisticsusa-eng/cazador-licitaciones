@@ -528,8 +528,10 @@ def _pasa_el_score(item) -> bool:
     """
     try:
         a = item[1]
-        diag = (a or {}).get("diagnostico")
-        if not isinstance(diag, dict) or "score" not in diag:
+        # `_diag` acepta el analisis completo y el diagnostico ya
+        # aplanado (Fase 22), que es como se prueba el enrutamiento.
+        diag = _diag(a)
+        if not diag or "score" not in diag:
             return True
         bruto = diag.get("score")
         if isinstance(bruto, bool) or not isinstance(bruto, (int, float)):
@@ -558,6 +560,183 @@ def filtrar_notificables(viables: list) -> list:
     """
     return [item for item in viables
             if _pasa_el_bloqueo(item) and _pasa_el_score(item)]
+
+
+# ---------------------------------------------------------------------------
+# Fase 22: cortes por COMPUERTA, memoria de descartes y enrutamiento.
+#
+# Un aviso que cae por TURNKEY_TRAP, AMENDMENT_HOLD o QTY_CONFLICT ya no
+# llega a `notificables` (su score queda por debajo del umbral de la
+# Fase 21, que es para lo que esta disenado). El problema es que entonces
+# desaparece en silencio: no sale a Telegram, no queda en el embudo y en
+# el proximo barrido vuelve a caer igual, sin que nadie se entere de que
+# hay una cola de basura que se repite.
+#
+# Aqui se recogen esos cortes, se les pone HUELLA (aviso + motivo +
+# contenido) para no re-alertar basura identica, y se mandan al canal de
+# auditoria si esta configurado. Con los canales vacios, que es el
+# defecto, no cambia NADA de lo que hoy sale: el corte solo se cuenta en
+# el resumen y se apunta al log.
+# ---------------------------------------------------------------------------
+
+
+def _diag(a) -> dict:
+    """
+    El diagnostico de un analisis, o {}. Nunca lanza.
+
+    Acepta DOS formas y las dos hacen falta: el analisis completo, donde
+    el juicio esta en la clave `diagnostico` (que es como viaja en la
+    ficha y en la base), y un `Diagnostico` ya aplanado con `a_dict()`,
+    que es como se prueba aqui y como se pasa por JSON. Sin la segunda,
+    `es_listo_para_rfq(D.a_dict())` devolveria siempre False y el
+    enrutamiento mandaria todo al canal principal sin decir por que.
+    """
+    try:
+        if not isinstance(a, dict):
+            return {}
+        d = a.get("diagnostico")
+        if isinstance(d, dict) and d:
+            return d
+        # Un Diagnostico aplanado: tiene `verdict` y no trae `diagnostico`
+        # dentro (un analisis SIEMPRE trae la clave, aunque este vacia).
+        if "diagnostico" not in a and "verdict" in a:
+            return a
+        return {}
+    except Exception:                          # pragma: no cover
+        return {}
+
+
+def _tupla(d: dict, clave: str) -> list[str]:
+    v = d.get(clave)
+    if not isinstance(v, (list, tuple)):
+        return []
+    return [str(x).strip() for x in v if str(x).strip()]
+
+
+def descalificadores(a) -> list[str]:
+    """Las compuertas cerradas de este aviso (Fase 22)."""
+    return _tupla(_diag(a), "disqualifiers")
+
+
+def advertencias(a) -> list[str]:
+    """Los avisos del broker de este aviso (Fase 22)."""
+    return _tupla(_diag(a), "warnings")
+
+
+def es_listo_para_rfq(a) -> bool:
+    """
+    Es RFQ_READY de VERDAD? (candidato, sin compuertas, sin avisos).
+
+    Es el criterio de enrutamiento al canal `shortlist`: un aviso con un
+    solo warning no sale ahi, porque la shortlist es para lo que se puede
+    mandar al cliente sin revisar nada. Los registros antiguos, que no
+    traen ni `disqualifiers` ni `warnings`, cuentan como limpios: no
+    poder leer un dato que aun no existe no puede ser motivo de apartar
+    un aviso que hasta aqui iba solo.
+    """
+    try:
+        d = _diag(a)
+        if not d:
+            return False
+        if d.get("disqualifiers") or d.get("warnings"):
+            return False
+        if d.get("verdict") != "CANDIDATE_RFQ":
+            return False
+        return d.get("rfq_habilitado") is not False
+    except Exception:                          # pragma: no cover
+        return False
+
+
+def corte_por_friccion(viables: list, notificables: list) -> list[dict]:
+    """
+    Los avisos que cayeron por COMPUERTA y no salen (Fase 22).
+
+    Devuelve una lista con la MISMA forma siempre, vacia si no hay:
+
+        [{"notice_id", "titulo", "motivos": [...], "huella", "nuevo"}]
+
+    Solo entra lo que NO sale por otra causa: si ya esta cortado por
+    hard_reject, ese motivo ya se conto y contarlo dos veces ensucia el
+    resumen. `nuevo` es False cuando la MEMORIA ya vio exactamente el
+    mismo descarte (mismo aviso, mismo motivo, mismo texto), que es la
+    condicion para no volver a avisar.
+
+    Nunca lanza.
+    """
+    salen: set = set()
+    for item in (notificables or []):
+        try:
+            nid = str((item[1] or {}).get("notice_id") or "").strip()
+        except Exception:                      # pragma: no cover
+            nid = ""
+        if nid:
+            salen.add(nid)
+
+    try:
+        memoria = bool(getattr(config, "MEMORIA_DESCARTES_ACTIVA", True))
+    except Exception:                          # pragma: no cover
+        memoria = True
+
+    out: list[dict] = []
+    vistos: set = set()
+    for item in (viables or []):
+        try:
+            a = item[1]
+        except Exception:                      # pragma: no cover
+            continue
+        nid = str((a or {}).get("notice_id") or "").strip()
+        if not nid or nid in salen or nid in vistos:
+            continue
+        if str((a or {}).get("hard_reject") or "").strip():
+            continue
+        motivos = descalificadores(a)
+        if not motivos:
+            continue
+        vistos.add(nid)
+
+        contenido = " ".join([
+            str((a or {}).get("title") or ""),
+            str((a or {}).get("producto") or ""),
+            str((a or {}).get("modelo_especifico") or ""),
+        ])
+        huella = store.huella_descarte(nid, "|".join(motivos), contenido)
+        previo = ""
+        if memoria:
+            try:
+                previo = store.descarte_previo(nid, huella)
+                store.registrar_descarte(nid, "|".join(motivos), huella)
+            except Exception as _e:             # pragma: no cover
+                _log(f"   [memoria] no se pudo registrar {nid[:8]}: {_e}")
+                previo = ""
+        out.append({
+            "notice_id": nid,
+            "titulo": str((a or {}).get("title") or "")[:90],
+            "motivos": motivos,
+            "huella": huella,
+            "nuevo": not previo,
+        })
+    return out
+
+
+def _canal_para(a, chat_id: str) -> str:
+    """
+    Que canal recibe ESTE aviso (Fase 22).
+
+    `TELEGRAM_CANAL_SHORTLIST` se lleva lo que es RFQ_READY sin manchas;
+    todo lo demas va al canal principal de siempre. Con los dos canales
+    vacios, o con `ENRUTAR_POR_VEREDICTO` apagado, devuelve `chat_id`
+    literal, que es exactamente el comportamiento anterior.
+    """
+    try:
+        if not getattr(config, "ENRUTAR_POR_VEREDICTO", True):
+            return chat_id
+        corto = str(getattr(config, "TELEGRAM_CANAL_SHORTLIST", "")
+                    or "").strip()
+        if not corto or not es_listo_para_rfq(a):
+            return chat_id
+        return corto
+    except Exception:                          # pragma: no cover
+        return chat_id
 
 
 # ------------------------------------------------- CAUSA DEL FALLO DE IA
@@ -1390,6 +1569,37 @@ def escanear(chat_id: str, dias: int | None = None, progreso=None) -> dict:
                 motivos_hr[_k] = motivos_hr.get(_k, 0) + 1
         resumen["hard_reject_motivo"] = motivos_hr
 
+    # --- Fase 22: cortes por COMPUERTA + memoria de descartes ---
+    #
+    # Lo que cae por TURNKEY_TRAP, AMENDMENT_HOLD o QTY_CONFLICT ya no
+    # esta en `notificables` (su score queda por debajo del umbral de la
+    # Fase 21), asi que aqui es el unico sitio donde se puede contar.
+    # Con los canales vacios, que es el defecto, solo se apunta al log y
+    # al resumen: el envio de siempre no cambia ni un byte.
+    corte_friccion: list = []
+    try:
+        corte_friccion = corte_por_friccion(viables, notificables)
+    except Exception as _e:
+        _log(f"Fase 22: no se pudo montar el corte de friccion ({_e})")
+    if corte_friccion:
+        _nuevos = sum(1 for x in corte_friccion if x.get("nuevo"))
+        resumen["corte_friccion"] = len(corte_friccion)
+        resumen["corte_friccion_nuevos"] = _nuevos
+        _log(
+            f"   [corte] {len(corte_friccion)} avisos por compuerta "
+            f"({_nuevos} vistos por primera vez)"
+        )
+        for _x in corte_friccion[:12]:
+            _log(f"      {_x['notice_id'][:8]}: "
+                 f"{_x['motivos'][0][:74]}")
+        if getattr(config, "MEMORIA_DESCARTES_ACTIVA", True):
+            try:
+                _borrados = store.limpiar_descartes()
+                if _borrados:
+                    _log(f"   [memoria] {_borrados} descartes caducados")
+            except Exception as _e:             # pragma: no cover
+                _log(f"   [memoria] no se pudo limpiar ({_e})")
+
     top = notificables[: config.MAX_NOTIFICACIONES]
     if len(notificables) > config.MAX_NOTIFICACIONES:
         _log(
@@ -1414,7 +1624,11 @@ def escanear(chat_id: str, dias: int | None = None, progreso=None) -> dict:
                 resumen.get("omitidas_riesgo_alto", 0) + 1)
             continue
         ok = telegram_notify.enviar(
-            chat_id, telegram_notify.formatear_analisis(a), html_mode=True
+            # Fase 22: enrutamiento por veredicto. Con los canales vacios,
+            # que es el defecto, `_canal_para` devuelve `chat_id` tal cual
+            # y el envio es identico al de siempre.
+            _canal_para(a, chat_id),
+            telegram_notify.formatear_analisis(a), html_mode=True
         )
         if ok:
             resumen["notificadas"] += 1
@@ -1422,6 +1636,28 @@ def escanear(chat_id: str, dias: int | None = None, progreso=None) -> dict:
             resumen["errores"].append(
                 f"No se pudo notificar {str(a.get('notice_id'))[:8]}"
             )
+
+    # --- Fase 22: el canal de AUDITORIA ---
+    #
+    # Los cortes por compuerta, que no salen al canal principal. Solo se
+    # mandan los VISTOS POR PRIMERA VEZ: la memoria de descartes es
+    # justamente para no re-alertar la misma basura identica barrido tras
+    # barrido, y un canal de auditoria que grita lo mismo cada dos horas
+    # se termina ignorando.
+    if (corte_friccion and not config.DRY_RUN
+            and getattr(config, "TELEGRAM_CANAL_AUDIT", "").strip()):
+        _nuevos_corte = [x for x in corte_friccion if x.get("nuevo")]
+        if _nuevos_corte:
+            try:
+                ok_aud = telegram_notify.enviar(
+                    config.TELEGRAM_CANAL_AUDIT.strip(),
+                    telegram_notify.formatear_auditoria(_nuevos_corte),
+                    html_mode=True,
+                )
+                if ok_aud:
+                    resumen["auditorias"] = resumen.get("auditorias", 0) + 1
+            except Exception as _e:             # pragma: no cover
+                _log(f"   [auditoria] no se pudo enviar ({_e})")
 
     resumen["descarte_motivo"] = dict(DESCARTE_POR_MOTIVO)
     # El embudo completo, en el orden en que se aplica. `puntuales` y

@@ -420,6 +420,164 @@ def _leer_analisis(fila) -> dict:
         return {}
 
 
+def leer_analisis_id(notice_id: str) -> dict:
+    """
+    El analisis guardado de ESTE aviso, o {}. Nunca lanza.
+
+    A diferencia de `analisis_recientes`, que sirve las novedades para la
+    ficha `/pdf`, esta devuelve UNO concreto por su clave y sin mirar el
+    `viable`: se usa para comparar el estado ACTUAL de un pliego con el
+    que teniamos la vez anterior (enmiendas, cantidades), y para eso hace
+    falta el registro exacto, no la lista de las ultimas.
+
+    Se crea la tabla de la misma forma perezosa que el resto del modulo:
+    `CREATE TABLE IF NOT EXISTS` sobre un esquema ya existente no lo
+    toca, solo anade si falta. Un error de base no puede tumbar quien
+    llame: devuelve {} y quien llama decide con lo que haya.
+    """
+    nid = str(notice_id or "").strip()
+    if not nid:
+        return {}
+    init_db()
+    try:
+        with _lock, _conexion() as c:
+            c.execute(
+                "CREATE TABLE IF NOT EXISTS analisis_guardados ("
+                "  notice_id TEXT PRIMARY KEY,"
+                "  fecha TEXT NOT NULL,"
+                "  viable INTEGER NOT NULL DEFAULT 1,"
+                "  cuerpo TEXT NOT NULL)"
+            )
+            fila = c.execute(
+                "SELECT cuerpo FROM analisis_guardados WHERE notice_id = ?",
+                (nid,),
+            ).fetchone()
+    except sqlite3.Error:
+        return {}
+    return _leer_analisis(fila)
+
+
+# ---------------------------------------------------------------------------
+# Fase 22: MEMORIA LOCAL DE DESCARTES.
+#
+# Por notice_id y HUELLA del motivo, no por fecha: lo que se quiere evitar
+# es re-alertar la misma basura identica barrido tras barrido, y eso
+# depende de que el aviso siga cayendo por LO MISMO con el MISMO texto,
+# no de cuanto tiempo ha pasado.
+#
+# Es una tabla NUEVA (`CREATE TABLE IF NOT EXISTS`) y no una columna
+# anadida a `licitaciones_procesadas`: el esquema existente no se toca,
+# y una tabla que no existia no puede romper a nadie.
+#
+# Solo se usan los cortes de las compuertas de la Fase 22, asi que un
+# aviso que hoy se notifica sigue notificandose exactamente igual.
+# ---------------------------------------------------------------------------
+_DESCARTES_DDL = (
+    "CREATE TABLE IF NOT EXISTS descartes_friccion ("
+    "  notice_id TEXT PRIMARY KEY,"
+    "  motivo    TEXT,"
+    "  huella    TEXT,"
+    "  fecha     TEXT)"
+)
+
+
+def huella_descarte(notice_id: str, motivo, contenido) -> str:
+    """
+    La huella de UN descarte: que aviso, que motivo y que texto.
+
+    Se calcula aqui y no en el escaner para que el criterio este en un
+    solo sitio: si un dia hay que anadir algo a la huella, se anade en un
+    sitio. Hash corto (16 hex) porque es un identificador y no un
+    documento; dos descartes iguales colisionan y eso es exactamente lo
+    que se quiere.
+    """
+    import hashlib
+    partes = [
+        str(notice_id or "").strip().lower(),
+        " ".join(str(motivo or "").split()).lower(),
+        " ".join(str(contenido or "").split()).lower()[:2000],
+    ]
+    return hashlib.sha1("\x1f".join(partes).encode("utf-8",
+                                                   "replace")).hexdigest()[:16]
+
+
+def registrar_descarte(notice_id: str, motivo, huella) -> None:
+    """
+    Anota (o reanota) el motivo por el que cayo este aviso. Nunca lanza.
+
+    `INSERT OR REPLACE`: el ultimo motivo manda, porque es el que se vio
+    en el barrido mas reciente.
+    """
+    nid = str(notice_id or "").strip()
+    if not nid or not str(huella or "").strip():
+        return
+    init_db()
+    try:
+        with _lock, _conexion() as c:
+            c.execute(_DESCARTES_DDL)
+            c.execute(
+                "INSERT OR REPLACE INTO descartes_friccion"
+                "(notice_id, motivo, huella, fecha) VALUES (?,?,?,?)",
+                (nid, str(motivo or "")[:500], str(huella), _ahora()),
+            )
+    except sqlite3.Error as e:
+        print(f"[store] No se pudo registrar el descarte de {nid}: {e}")
+
+
+def descarte_previo(notice_id: str, huella: str) -> str:
+    """
+    El motivo registrado si ESTE descarte ya se vio, o "" si es nuevo.
+
+    La comparacion es por huella y no por motivo suelto: el mismo aviso
+    cayendo por lo mismo con el mismo texto es basura identica y no
+    merece un segundo aviso; el mismo aviso cayendo por OTRO motivo es
+    noticia nueva y hay que contarlo.
+    """
+    nid = str(notice_id or "").strip()
+    h = str(huella or "").strip()
+    if not nid or not h:
+        return ""
+    init_db()
+    try:
+        with _lock, _conexion() as c:
+            c.execute(_DESCARTES_DDL)
+            fila = c.execute(
+                "SELECT motivo, huella FROM descartes_friccion"
+                " WHERE notice_id = ?", (nid,),
+            ).fetchone()
+    except sqlite3.Error:
+        return ""
+    if not fila:
+        return ""
+    return str(fila[0] or "") if str(fila[1] or "") == h else ""
+
+
+def limpiar_descartes(dias: int | None = None) -> int:
+    """
+    Borra los descartes mas viejos que `dias` (o
+    config.MEMORIA_DESCARTES_DIAS). Devuelve cuantos se fueron.
+
+    Sin este barrido la tabla crece un registro por aviso descartado por
+    dia, que a un anio son miles de filas que nadie vuelve a leer.
+    """
+    try:
+        limite = int(dias) if dias is not None else int(
+            getattr(config, "MEMORIA_DESCARTES_DIAS", 30))
+    except (TypeError, ValueError):            # pragma: no cover
+        limite = 30
+    init_db()
+    try:
+        with _lock, _conexion() as c:
+            c.execute(_DESCARTES_DDL)
+            cur = c.execute(
+                "DELETE FROM descartes_friccion WHERE fecha < ?",
+                (_hace(max(1, limite)),),
+            )
+            return int(cur.rowcount or 0)
+    except sqlite3.Error:                      # pragma: no cover
+        return 0
+
+
 def analisis_recientes(limite: int = 10) -> list[dict]:
     """Los analisis viables guardados, del mas nuevo al mas viejo."""
     init_db()

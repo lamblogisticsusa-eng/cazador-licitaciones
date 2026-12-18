@@ -462,3 +462,177 @@ def para_oportunidad(terminos: list[str], producto: str = "",
 def texto_plano(terminos: list[str]) -> str:
     """Los terminos como texto, para copiar y pegar a mano."""
     return " · ".join(_limpiar(t) for t in (terminos or []) if _limpiar(t))
+
+
+# ---------------------------------------------------------------------------
+# Fase 22: KILL-LIST contextual de distribuidores.
+#
+# El problema concreto: sugerir Grainger o McMaster-Carr para un equipo a
+# medida o bajo norma pesada es mandar al usuario a un proveedor que ya
+# sabe que va a decir que no. Esas dos casas no fabrican, no califican y
+# no pueden firmar un certificado de material, y el usuario pierde un dia
+# entero descubriendolo.
+#
+# La decision aqui NO es una opinion sobre la marca: sale del EXPEDIENTE.
+# Si el pliego trae JOTFOC, MIL-PRF, QPL/QML, DFARS/IUID o "source
+# controlled drawing", el producto exige fabricacion especial o
+# certificacion pesada, y ahi los genericos se quitan. Si el pliego trae
+# OEMs, P/N, NSN o CAGE, esos mismos datos se convierten en las pistas
+# con las que buscar al proveedor de verdad.
+#
+# Todo es configurabile desde config y todo se puede apagar con
+# KILL_LIST_ACTIVO = False, que es el comportamiento de siempre.
+# ---------------------------------------------------------------------------
+
+# Los mayoristas GENERICOS: catalogo amplio, stock inmediato, cero
+# fabricacion. Van bien para un repuesto con NSN y mal para todo lo demas.
+DISTRIBUIDORES_GENERICOS: tuple = (
+    "Grainger", "McMaster", "McMaster-Carr", "Zoro", "Platt", "Faire",
+    "Supplyhouse", "Wesco", "Radwell", "MRO Electric", "ThomasNet",
+    "Global Sources", "MSC", "Fastenal", "Uline", "HD Supply",
+    "Applied Industrial", "Motion Industries", "Kaman",
+)
+
+_RE_KILL: dict = {}
+
+
+def _coincide(texto: str, frase: str) -> bool:
+    """La formula con limites de palabra a los dos lados, cacheada."""
+    if not texto or not frase:
+        return False
+    p = _RE_KILL.get(frase)
+    if p is None:
+        p = re.compile(r"(?<![A-Za-z0-9])" + re.escape(frase)
+                       + r"(?![A-Za-z0-9])", re.I)
+        _RE_KILL[frase] = p
+    return bool(p.search(texto))
+
+
+def _es_generico(nombre) -> bool:
+    """Es uno de los distribuidores genericos de la lista?"""
+    n = str(nombre or "").strip().lower()
+    if not n:
+        return False
+    return any(str(g).lower() in n or n in str(g).lower()
+               for g in DISTRIBUIDORES_GENERICOS)
+
+
+def pistas_de_expediente(entidades: dict, producto: str = "") -> list[str]:
+    """
+    Las busquedas que hay que hacer SABENDO lo que pide el pliego.
+
+    Con un NSN y un P/N en la mano el distribuidor busca y contesta; con
+    un OEM nombrado, la busqueda va directa al fabricante. La lista va
+    de lo mas especifico a lo mas generico, porque la ficha ensena las
+    tres primeras y el orden es el que decide cual se abre.
+    """
+    ent = entidades if isinstance(entidades, dict) else {}
+    out: list[str] = []
+    vistos: set = set()
+
+    def _mete(base, sufijo=""):
+        b = str(base or "").strip()
+        if not b or b.lower() in vistos:
+            return
+        vistos.add(b.lower())
+        out.append((b + sufijo).strip())
+
+    for marca in (ent.get("marcas") or [])[:3]:
+        _mete(marca, " manufacturer usa")
+    for pn in (ent.get("pn") or [])[:3]:
+        _mete(f'"{pn}" supplier usa')
+    for nsn in (ent.get("nsn") or [])[:2]:
+        _mete(f"NSN {nsn}", " distributor usa")
+    for cage in (ent.get("cage") or [])[:1]:
+        _mete(f"CAGE {cage}", " manufacturer usa")
+    for norma in (ent.get("normas") or [])[:2]:
+        if str(norma).upper() in ("DFARS", "IUID", "MIL-PRF", "QPL", "QML"):
+            _mete(str(norma), " qualified supplier usa")
+    if ent.get("jotfoc"):
+        _mete("JOTFOC", " qualified manufacturer usa")
+    if producto:
+        _mete(str(producto)[:60], " manufacturer usa")
+    return out[:6]
+
+
+def kill_list(texto: str = "", entidades: dict | None = None,
+              candidatos: list | None = None, producto: str = "") -> dict:
+    """
+    Hay que quitar los genericos y buscar al fabricante?
+
+    Devuelve SIEMPRE la misma forma, con la kill-list apagada o sin
+    coincidencias incluida:
+
+        {
+          "activo":      bool,        # hay que filtrar?
+          "motivo":      str,         # por que, en una frase
+          "senales":     [...],       # lo que disparo la decision
+          "genericos":   [...],       # nombres quitados
+          "candidatos":  [...],       # los que quedan (max 3)
+          "pistas":      [...],       # busquedas por el expediente
+        }
+
+    Regla, y es la que evita el falso positivo caro: se activa con UNA
+    norma pesada (una sola certificacion ya descarta al mayorista) o con
+    DOS senales de fabricacion especial (una frase suelta no basta: "per
+    plan" aparece en la mitad de los textos de entrega). Nunca lanza.
+    """
+    salida = {"activo": False, "motivo": "", "senales": [], "genericos": [],
+              "candidatos": list(candidatos or []), "pistas": []}
+    try:
+        import config
+        if not getattr(config, "KILL_LIST_ACTIVO", True):
+            salida["pistas"] = pistas_de_expediente(entidades, producto)
+            return salida
+
+        cuerpo = str(texto or "")
+        ent = entidades if isinstance(entidades, dict) else {}
+        normas = [str(x).upper() for x in (ent.get("normas") or [])]
+        if ent.get("jotfoc") and "JOTFOC" not in normas:
+            normas.append("JOTFOC")
+
+        normas_pesadas = [n for n in normas
+                          if any(str(k).upper() in n
+                                 for k in (getattr(config, "KILL_LIST_NORMAS",
+                                                   ()) or ()))]
+        senales = [s for s in (getattr(config, "KILL_LIST_SENALES", ()) or ())
+                   if _coincide(cuerpo, str(s))]
+
+        activo = bool(normas_pesadas) or len(senales) >= 2
+        if activo:
+            if normas_pesadas:
+                motivo = ("exige certificacion pesada: "
+                          + ", ".join(normas_pesadas[:4]))
+            else:
+                motivo = ("fabricacion especial: "
+                          + ", ".join(senales[:4]))
+        else:
+            motivo = ""
+
+        genericos: list[str] = []
+        candidatos_ok: list = []
+        for c in (candidatos or []):
+            nombre = str((c or {}).get("nombre") or c or "")
+            if activo and _es_generico(nombre):
+                if nombre not in genericos:
+                    genericos.append(nombre)
+                continue
+            candidatos_ok.append(c)
+
+        salida.update({
+            "activo": bool(activo),
+            "motivo": motivo,
+            "senales": list(normas_pesadas) + list(senales),
+            "genericos": genericos,
+            "candidatos": candidatos_ok[:3],
+            "pistas": pistas_de_expediente(ent, producto),
+        })
+    except Exception:                          # pragma: no cover
+        # La kill-list es una mejora, no una dependencia: si falla, se
+        # sigue mostrando la lista de siempre en vez de no mostrar nada.
+        salida["motivo"] = ""
+        salida["senales"] = []
+        salida["activo"] = False
+        salida["genericos"] = []
+        salida["candidatos"] = list(candidatos or [])
+    return salida

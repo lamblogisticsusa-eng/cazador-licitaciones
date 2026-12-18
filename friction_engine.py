@@ -77,6 +77,19 @@ CANDIDATE_RFQ = "CANDIDATE_RFQ"
 
 VEREDICTOS = (AUTO_REJECT, HIGH_FRICTION_REVIEW, CANDIDATE_RFQ)
 
+# El vocabulario CORTO del broker (Fase 22): REJECT | MANUAL_REVIEW |
+# RFQ_READY. Es un MAPEO de los tres de arriba y no un sustituto, y la
+# razon es practica: `verdict` es el contrato del dato, se guarda asi en
+# SQLite y lo leen store, Telegram, hard_reject y media docena de tests.
+# Cambiar los literales aqui romperia todas esas cosas a la vez; exponer
+# ademas los tres nombres cortos no rompe nada y es lo que piden los
+# consumidores externos.
+VEREDICTOS_BROKER = {
+    CANDIDATE_RFQ: "RFQ_READY",
+    HIGH_FRICTION_REVIEW: "MANUAL_REVIEW",
+    AUTO_REJECT: "REJECT",
+}
+
 # Lo que se pinta en la ficha. El veredicto DEL DIAGNOSTICO es el literal
 # ingles (es el contrato del dato, y se guarda asi en la base); la frase
 # que lee el usuario es esta, en castellano, igual que hace
@@ -162,6 +175,25 @@ _RE_FRICCION_CONTRACTUAL = re.compile(
     r"|\b(?:build|built|made|fabricat(?:e|ed))\s+(?:to|under)\s+"
     r"(?:print|drawing|prints?|spec(?:ification)?s?)\b"
     r"|\bper\s+(?:the\s+)?drawings?\s+and\s+spec(?:ification)?s?\b",
+    re.I)
+
+# --- Fase 22: senales para las compuertas del broker ---
+#
+# CLIN "NSP" (Not Separately Priced): una linea que no trae precio propio
+# se cotiza a ojo y arrastra al resto de la tabla.
+_RE_NSP = re.compile(r"\bNSP\b|\bnot\s+separately\s+priced\b", re.I)
+
+# Mezcla suministro + servicio. Son FORMULAS de contrato de servicio, no
+# "installation" a secas: esa palabra aparece dentro de la descripcion de
+# un repuesto perfectamente comprable y un veto sobre ella se comeria el
+# catalogo. Solo cuenta junto a CLIN numerados, que es donde la mezcla
+# duele de verdad (una mitad de la tabla se cotiza y la otra no).
+_RE_MEZCLA_SERVICIO = re.compile(
+    r"\blabor\s+only\b|\bprovide(?:d)?\s+labor\b|\blabor\s+hours?\b"
+    r"|\btime\s+and\s+materials\b|\bfield\s+services?\b"
+    r"|\b(?:installation|maintenance|repair)\s+services?\b"
+    r"|\bservices?\s+performed\s+(?:on|at|in)\s+site\b"
+    r"|\bsystem\s+integration\b|\bfield\s+installation\b",
     re.I)
 
 # Agencias civiles: compran bienes comerciales y no suelen arrastrar los
@@ -437,6 +469,15 @@ class Contexto:
     # de aspecto.
     naics: str = ""                    # codigo o prefijo NAICS del aviso
     psc: str = ""                      # codigo de producto (PSC)
+    # --- Fase 22: lo que el parser determinista ya sabia ---
+    # Igual que los dos de arriba: AL FINAL y con defecto, para que un
+    # Contexto() de la Fase 10 o un registro guardado antes de hoy sigan
+    # construyendose y leyendose igual. Se inyectan desde pliego.py, que
+    # es donde estan los hechos; aqui solo se usan.
+    qty_conflict: bool = False         # CLIN / DOR / Ship-To no cuadran
+    evidencia_qty: str = ""            # el trozo literal discordante
+    enmienda: bool = False             # enmienda posterior a la ingesta
+    enmienda_texto: str = ""           # "SF 30; Amendment 0002"
 
 
 @dataclass(frozen=True)
@@ -460,6 +501,32 @@ class Diagnostico:
     avisos: tuple[str, ...] = ()
     rfq_habilitado: bool = False
     motivo_rfq: str = ""
+    # --- Fase 22: las compuertas del broker ---
+    # Van AL FINAL con defecto, por la misma razon que el resto de campos
+    # nuevos de este dataclass: un registro guardado antes de hoy no las
+    # trae, `desde_dict` las rellena con su defecto, y la ficha de
+    # Telegram no cambia de aspecto por una ausencia.
+    #
+    # `disqualifiers` es lo que hoy se llamaria NEEDS_DIFF / REJECT: la
+    # lista de compuertas que impiden que el aviso sea RFQ_READY. La
+    # tradicion a los tres verbos cortos vive en `broker_verdict`, que es
+    # un MAPEO y no un sustituto: `verdict` sigue siendo el vocabulario
+    # que usan store, Telegram y la suite, y cambiarlo aqui romperia las
+    # tres cosas a la vez.
+    disqualifiers: tuple[str, ...] = ()
+    warnings: tuple[str, ...] = ()
+    confidence: float = 0.0
+    sweet_spot: int = 0
+
+    @property
+    def broker_verdict(self) -> str:
+        """RFQ_READY | MANUAL_REVIEW | REJECT, el vocabulario corto."""
+        return VEREDICTOS_BROKER.get(self.verdict, self.verdict)
+
+    @property
+    def descalificados(self) -> bool:
+        """Hay alguna compuerta cerrada? (atajo para quien solo pinta)."""
+        return bool(self.disqualifiers)
 
     def a_dict(self) -> dict:
         """Forma JSON segura, para store.guardar_analisis."""
@@ -475,6 +542,14 @@ class Diagnostico:
             "avisos": list(self.avisos),
             "rfq_habilitado": bool(self.rfq_habilitado),
             "motivo_rfq": self.motivo_rfq,
+            # Fase 22. Las cuatro se anaden, no se cambian: un JSON
+            # guardado antes de hoy no las trae y `desde_dict` le pone el
+            # defecto, de modo que reabrir un registro antiguo sigue
+            # devolviendo exactamente el mismo diagnostico de siempre.
+            "disqualifiers": list(self.disqualifiers),
+            "warnings": list(self.warnings),
+            "confidence": round(float(self.confidence), 3),
+            "sweet_spot": int(self.sweet_spot),
         }
 
     @staticmethod
@@ -490,6 +565,22 @@ class Diagnostico:
                 return tuple(str(x) for x in v)
             return ()
 
+        def _conf(v) -> float:
+            try:
+                f = float(v)
+            except (TypeError, ValueError):
+                return 0.0
+            if f != f or abs(f) == float("inf"):
+                return 0.0
+            return max(0.0, min(1.0, f))
+
+        def _pct(v) -> int:
+            try:
+                n = int(v)
+            except (TypeError, ValueError):
+                return 0
+            return max(0, min(100, n))
+
         dias = d.get("days_to_deadline")
         return Diagnostico(
             verdict=str(d["verdict"]),
@@ -503,6 +594,10 @@ class Diagnostico:
             avisos=_tupla(d.get("avisos")),
             rfq_habilitado=bool(d.get("rfq_habilitado")),
             motivo_rfq=str(d.get("motivo_rfq") or ""),
+            disqualifiers=_tupla(d.get("disqualifiers")),
+            warnings=_tupla(d.get("warnings")),
+            confidence=_conf(d.get("confidence")),
+            sweet_spot=_pct(d.get("sweet_spot")),
         )
 
 
@@ -872,6 +967,297 @@ def friccion_contractual(texto: str) -> str:
     return " ".join(m.group(0).split())[:60]
 
 
+# ---------------------------------------------------------------------------
+# Fase 22: las COMPUERTAS del broker.
+#
+# Se separan de `REGLAS` a proposito, y la razon es de contrato y no de
+# estetica: `REGLAS` alimenta `matched_rules`, `_PESOS` y las tres
+# severidades que la suite fija valor por valor. Meter aqui una regla
+# nueva cambiaria esas tres cosas y romperia la Fase 10 y la Fase 21 de
+# golpe. Las compuertas devuelven SU propia lista, que viaja en campos
+# nuevos del `Diagnostico`, y el score las aplica aparte.
+#
+# Tres salidas posibles por compuerta, y las tres son decisiones:
+#
+#   disqualifier   el aviso NO puede ser RFQ_READY. Su score se techa
+#                  por debajo del umbral de candidato y su veredicto
+#                  baja a MANUAL_REVIEW (o a REJECT si el modo lo dice).
+#   warning        el aviso sigue vivo, pero con la mancha visible en la
+#                  ficha. Nunca llega a 100/100.
+#   penalizacion   puntos, como las reglas de siempre.
+#
+# Y TODO es configurable desde config: ni un numero mago en la logica.
+# ---------------------------------------------------------------------------
+_RE_COMPUERTA: dict = {}
+
+
+def _patron_compuerta(frase: str):
+    """La formula con limites de palabra a los dos lados, cacheada."""
+    p = _RE_COMPUERTA.get(frase)
+    if p is None:
+        p = re.compile(r"(?<![A-Za-z0-9])" + re.escape(frase)
+                       + r"(?![A-Za-z0-9])", re.I)
+        _RE_COMPUERTA[frase] = p
+    return p
+
+
+def _senales_turnkey(texto: str) -> list[str]:
+    """
+    Las formulas de llave en mano que aparecen en el texto, en el orden
+    de config.TURNKEY_SENALES y sin repetir.
+
+    Formulas y no palabras sueltas: "design and construction" es un
+    contrato de obra, "design" suelto esta en la mitad de la descripcion
+    de un producto comercial. Con limites de palabra ademas, para que
+    "turn-key" no se coma "turn-keyed" ni un numero de parte.
+    """
+    cuerpo = str(texto or "")
+    if not cuerpo:
+        return []
+    fuera: list[str] = []
+    for frase in (getattr(config, "TURNKEY_SENALES", ()) or ()):
+        f = str(frase).strip()
+        if not f:
+            continue
+        if _patron_compuerta(f).search(cuerpo) and f not in fuera:
+            fuera.append(f)
+    return fuera
+
+
+def _min_tope(actual, nuevo):
+    """El techo mas severo de los dos, ignorando los apagados (None)."""
+    if actual is None:
+        return nuevo
+    if nuevo is None:
+        return actual
+    try:
+        return min(int(actual), int(nuevo))
+    except (TypeError, ValueError):
+        return actual
+
+
+def compuertas(texto: str, contexto: Contexto | None = None) -> dict:
+    """
+    Las cuatro compuertas de la Fase 22, ya decididas.
+
+        TURNKEY_TRAP            diseno / demolicion / instalacion /
+                                as-built / RDT / bonding / seguros
+        MULTI_CLIN_COMPLEXITY   mezcla suministro+servicio o CLIN NSP
+        AMENDMENT_HOLD          enmienda posterior a la ingesta inicial
+        SCALE_GUARD             volumen o valor fuera del foco
+        (mas QTY_CONFLICT, que viene inyectado desde pliego.py)
+
+    Devuelve SIEMPRE la misma forma, tambien cuando todo esta apagado:
+
+        {"disqualifiers": (...), "warnings": (...), "penalizacion": int,
+         "tope_score": int|None, "senales": (...)}
+
+    `tope_score` es un minimo a aplicar sobre el score ya calculado
+    (None = sin techo). Nunca lanza: es la funcion que se llama dentro
+    de `evaluar`, y una excepcion ahi dejaria todo el barrido sin
+    diagnostico.
+    """
+    ctx = contexto or Contexto()
+    cuerpo = str(texto or "")
+    dq: list[str] = []
+    w: list[str] = []
+    pen = 0
+    tope = None
+    senales: list[str] = []
+
+    try:
+        # --- 1. TURNKEY_TRAP -------------------------------------------
+        if getattr(config, "TURNKEY_TRAP_ACTIVO", True) and cuerpo:
+            senales = _senales_turnkey(cuerpo)
+            if senales:
+                minimo = max(1, int(getattr(config, "TURNKEY_SENALES_MIN", 2)))
+                if len(senales) >= minimo:
+                    dq.append("TURNKEY_TRAP: "
+                              + ", ".join(senales[:4])
+                              + ("…" if len(senales) > 4 else ""))
+                else:
+                    # Una sola senal no descalifica (demasiado barato
+                    # tumbar un aviso con una frase), pero ya no puede
+                    # quedar en 100/100: es exactamente el falso
+                    # positivo "1 item COTS / Optima" que hay que
+                    # erradicar.
+                    w.append("TURNKEY_TRAP parcial: "
+                             + ", ".join(senales[:3]))
+                    tope = _min_tope(
+                        tope, int(getattr(config, "TURNKEY_TOPE_SCORE", 92)))
+
+        # --- 2. MULTI_CLIN_COMPLEXITY ----------------------------------
+        if getattr(config, "MULTI_CLIN_COMPLEXITY_ACTIVO", True) and cuerpo:
+            clins = contar_clins(cuerpo)
+            nsp = len(_RE_NSP.findall(cuerpo))
+            max_clins = max(1, int(getattr(config, "MULTI_CLIN_CLINS_MAX", 6)))
+            max_nsp = max(0, int(getattr(config, "MULTI_CLIN_NSP_MAX", 3)))
+            motivos: list[str] = []
+            if clins > max_clins:
+                motivos.append(f"{clins} CLIN (tope {max_clins})")
+            if nsp > max_nsp:
+                motivos.append(f"{nsp} CLIN NSP (tope {max_nsp})")
+            if (clins > 1 and not senales
+                    and _RE_MEZCLA_SERVICIO.search(cuerpo)):
+                motivos.append("suministro y servicio en el mismo pliego")
+            if motivos:
+                w.append("MULTI_CLIN_COMPLEXITY: " + "; ".join(motivos))
+                pen += int(getattr(config, "MULTI_CLIN_PENALIZACION", -14))
+
+        # --- 3. AMENDMENT_HOLD -----------------------------------------
+        # Solo con la bandera inyectada desde fuera. Detectar "Amendment"
+        # en el texto y cortar aqui reventaria la Fase 10, cuyo fixture
+        # trae "Amendment 001 issued" como boilerplate: una enmienda es
+        # un HECHO de ingesta (ha cambiado el pliego desde que lo
+        # leimos?), no una frase, y los hechos se inyectan.
+        if (getattr(config, "AMENDMENT_HOLD_ACTIVO", True)
+                and ctx.enmienda):
+            dq.append("AMENDMENT_HOLD: NEEDS_DIFF - "
+                      + (str(ctx.enmienda_texto or "").strip()
+                         or "enmienda posterior a la ingesta inicial")
+                      + "; verificar el pliego vigente antes del RFQ")
+
+        # --- 4. QTY_CONFLICT -------------------------------------------
+        if ctx.qty_conflict:
+            dq.append("QTY_CONFLICT: "
+                      + (str(ctx.evidencia_qty or "").strip()
+                         or "las fuentes de cantidad no cuadran"))
+            tope = _min_tope(
+                tope, int(getattr(config, "QTY_CONFLICT_TOPE_SCORE", 69)))
+
+        # --- 5. SCALE_GUARD --------------------------------------------
+        modo = str(getattr(config, "SCALE_GUARD_MODO", "alerta")
+                   or "alerta").strip().lower()
+        umbral_monto = 0.0
+        try:
+            umbral_monto = float(getattr(config, "SCALE_GUARD_MONTO_USD", 0.0)
+                                 or 0.0)
+        except (TypeError, ValueError):
+            umbral_monto = 0.0
+        if umbral_monto > 0 and ctx.monto:
+            try:
+                monto = float(ctx.monto)
+            except (TypeError, ValueError):
+                monto = 0.0
+            if monto > umbral_monto:
+                frase = (f"SCALE_GUARD: monto {monto:,.0f} USD por encima "
+                         f"del techo de intermediacion "
+                         f"({umbral_monto:,.0f} USD)")
+                dq.append(frase) if modo == "descarte" else w.append(frase)
+
+        umbral_qty = 0
+        try:
+            umbral_qty = int(getattr(config, "SCALE_GUARD_QTY_MAX", 0) or 0)
+        except (TypeError, ValueError):
+            umbral_qty = 0
+        if umbral_qty > 0 and cuerpo:
+            q = qty_maximo(cuerpo)
+            if q and q > umbral_qty:
+                frase = (f"SCALE_GUARD: {q:,} unidades por encima del "
+                         f"volumen operativo ({umbral_qty:,})")
+                dq.append(frase) if modo == "descarte" else w.append(frase)
+    except Exception as e:                       # pragma: no cover
+        # Una compuerta rota no puede tumbar el juicio entero: se anota
+        # como warning y el resto de la evaluacion sigue.
+        w.append(f"COMPUERTA: no se pudo evaluar ({e})")
+        return {"disqualifiers": (), "warnings": tuple(w), "penalizacion": 0,
+                "tope_score": None, "senales": ()}
+
+    return {"disqualifiers": tuple(dq), "warnings": tuple(w),
+            "penalizacion": int(pen), "tope_score": tope,
+            "senales": tuple(senales)}
+
+
+def sweet_spot(texto: str, contexto: Contexto | None = None) -> dict:
+    """
+    El sweet spot de joyas, en su PROPIO eje de 0 a 100 (Fase 22).
+
+        1-3 CLIN                          30
+        identificador comercial claro     25
+        empaque comercial / COTS          15
+        entrega directa, sin obra         15
+        set-aside acotado                 10
+        Nonmanufacturer Rule viable        5
+
+    NO entra en `score` por defecto, y eso es una decision y no una
+    omision: `score` esta fijado por la suite en valores concretos (90,
+    85, 100) y meter un bonus nuevo ahi haria fallar la Fase 10 y la 21
+    para redefinir un contrato. Con `SWEET_SPOT_EN_SCORE = True` se
+    pliega, que es el switch para quien quiera un criterio unico.
+    """
+    ctx = contexto or Contexto()
+    cuerpo = str(texto or "")
+    if not cuerpo.strip():
+        return {"puntos": 0, "motivos": [], "senales": []}
+
+    puntos = 0
+    motivos: list[str] = []
+
+    clins = contar_clins(cuerpo)
+    if 1 <= clins <= 3:
+        puntos += 30
+        motivos.append(f"{clins} CLIN")
+    elif clins > 3:
+        motivos.append(f"{clins} CLIN (fuera del sweet spot)")
+
+    ids = identificadores_comerciales(cuerpo)
+    if ids:
+        puntos += 25
+        motivos.append("identificador: " + ", ".join(ids[:3]))
+
+    if re.search(r"\bCommercial\s+Packaging\b|\bCOTS\b"
+                 r"|\bCommercial\s+Off[-\s]the[-\s]Shelf\b", cuerpo, re.I):
+        puntos += 15
+        motivos.append("empaque comercial / COTS")
+
+    senales = _senales_turnkey(cuerpo)
+    if not senales and not re.search(
+            r"\b(?:installation|construction|demolition)\s+services?\b",
+            cuerpo, re.I):
+        puntos += 15
+        motivos.append("entrega directa, sin obra")
+
+    if str(ctx.set_aside or "").strip():
+        puntos += 10
+        motivos.append("set-aside acotado")
+
+    if re.search(r"\bnon[-\s]?manufacturer\s+rule\b", cuerpo, re.I):
+        puntos += 5
+        motivos.append("Nonmanufacturer Rule")
+
+    return {"puntos": max(0, min(100, puntos)), "motivos": motivos,
+            "senales": senales}
+
+
+def _confianza(cuerpo: str, gates: dict, sweet: int, ctx: Contexto,
+               n_crit: int, n_alta: int) -> float:
+    """
+    Cuanto se puede fiar el juicio, de 0.05 a 0.99.
+
+    Nunca llega a 1.0 a proposito: esto es una heuristica sobre texto
+    extraido, y una heuristica que se declara cierta al 100% es una
+    heuristica que nadie va a revisar. Cada compuerta cerrada, cada
+    aviso y cada conflicto de dato bajan la confianza; un sweet spot
+    alto la sube un poco, porque ahi el texto es inequivoco.
+    """
+    if not cuerpo:
+        return 0.10
+    c = 0.95
+    c -= 0.15 * len(gates.get("disqualifiers") or ())
+    c -= 0.04 * len(gates.get("warnings") or ())
+    if ctx.qty_conflict:
+        c -= 0.10
+    if ctx.enmienda:
+        c -= 0.10
+    if n_crit:
+        c -= 0.20
+    elif n_alta:
+        c -= 0.10
+    if sweet >= 70:
+        c += 0.03
+    return round(max(0.05, min(0.99, c)), 3)
+
+
 def evaluar(texto: str, contexto: Contexto | None = None) -> Diagnostico:
     """
     Juzga un pliego y devuelve el diagnostico. Nunca lanza.
@@ -884,14 +1270,19 @@ def evaluar(texto: str, contexto: Contexto | None = None) -> Diagnostico:
 
         1. cualquier regla CRITICA  -> AUTO_REJECT (score a 0)
         2. texto vacio              -> HIGH_FRICTION_REVIEW (score a 0)
-        3. cualquier regla ALTA     -> HIGH_FRICTION_REVIEW
-        4. score >= umbral          -> CANDIDATE_RFQ
-        5. en otro caso             -> HIGH_FRICTION_REVIEW
+        3. cualquier compuerta      -> MANUAL_REVIEW / REJECT (Fase 22)
+        4. cualquier regla ALTA     -> HIGH_FRICTION_REVIEW
+        5. score >= umbral          -> CANDIDATE_RFQ
+        6. en otro caso             -> HIGH_FRICTION_REVIEW
 
     Y el score NUNCA contradice el veredicto: si el veredicto no es
     candidato, el numero se recorta por debajo del umbral. Un ficha que
     diga "Score 99/100" y "Fricción alta - revisión manual" a la vez es
     una ficha en la que no se puede confiar.
+
+    La Fase 22 anade `disqualifiers`, `warnings`, `confidence` y
+    `sweet_spot` sin tocar ninguno de los campos de antes: un registro
+    guardado sin ellos sigue devolviendo el mismo diagnostico.
     """
     ctx = contexto or Contexto()
     bruto = str(texto or "")
@@ -905,6 +1296,14 @@ def evaluar(texto: str, contexto: Contexto | None = None) -> Diagnostico:
     altas = tuple(r.etiqueta for r in coincidencias if r.severidad == ALTA)
     medias = tuple(r.etiqueta for r in coincidencias if r.severidad == MEDIA)
     ids = tuple(r.id for r in coincidencias)
+
+    # --- 1b. Las compuertas y el sweet spot (Fase 22) ---
+    # Se calculan ANTES del score porque las dos cosas leen el mismo
+    # texto que las reglas y porque el score necesita su penalizacion y
+    # su techo. No tocan `matched_rules`, que sigue siendo exclusivo de
+    # REGLAS.
+    gates = compuertas(cuerpo, ctx)
+    sweet = sweet_spot(cuerpo, ctx)
 
     # --- 2. Score ---
     if not cuerpo:
@@ -942,11 +1341,32 @@ def evaluar(texto: str, contexto: Contexto | None = None) -> Diagnostico:
         # empujar el score ni por encima de 100 ni por debajo de 0.
         cots = puntuacion_cots(cuerpo, ctx)
         score += cots["bonus"] + cots["penalizacion"]
+        # --- Fase 22: sweet spot, SOLO con el switch puesto ---
+        # Por defecto no entra en `score` (ver sweet_spot): `score` esta
+        # fijado por la suite en valores concretos y meterle un bonus
+        # nuevo aqui haria fallar la Fase 10 y la 21 para redefinir un
+        # contrato. SWEET_SPOT_EN_SCORE lo pliega para quien quiera un
+        # criterio unico.
+        if (getattr(config, "SWEET_SPOT_EN_SCORE", False)
+                and sweet["puntos"] >= max(
+                    0, int(getattr(config, "SWEET_SPOT_MINIMO", 70)))):
+            score += int(getattr(config, "SWEET_SPOT_BONUS", 10))
+        # --- Fase 22: la penalizacion de las compuertas ---
+        score += int(gates.get("penalizacion") or 0)
         if _mora_tiempo(dias):
             score += PENALIZACION_CIERRA_PRONTO
         if _fuera_del_foco(ctx.monto):
             score += PENALIZACION_FUERA_DEL_FOCO
         score = max(0, min(100, score))
+        # Los TECHOS de las compuertas van DESPUES del clamp, no antes:
+        # un techo de 92 o de 69 solo tiene sentido sobre el numero ya
+        # normalizado, y de paso queda garantizado que una compuerta no
+        # puede convivir jamas con un 100/100.
+        if gates.get("tope_score") is not None:
+            try:
+                score = min(score, max(0, int(gates["tope_score"])))
+            except (TypeError, ValueError):
+                pass
 
     # --- 3. Veredicto ---
     avisos: list[str] = []
@@ -965,6 +1385,7 @@ def evaluar(texto: str, contexto: Contexto | None = None) -> Diagnostico:
             pass
 
     umbral = int(getattr(config, "SCORE_CANDIDATO_MIN", 70))
+    disq = tuple(gates.get("disqualifiers") or ())
 
     if criticas:
         verdict = AUTO_REJECT
@@ -973,6 +1394,18 @@ def evaluar(texto: str, contexto: Contexto | None = None) -> Diagnostico:
         verdict = HIGH_FRICTION_REVIEW
         score = 0
         avisos.insert(0, "Sin texto que evaluar (descripción y pliego vacíos).")
+    elif disq:
+        # Fase 22: compuerta cerrada -> NEEDS_DIFF / REJECT, nunca
+        # RFQ_READY. El modo solo se aplica a TURNKEY_TRAP, que es el
+        # unico caso donde el operador puede querer un cierre a pelo;
+        # un conflicto de cantidad o una enmienda son dudas y las dudas
+        # se revisan, no se rechazan.
+        rechazar = (any(str(x).startswith("TURNKEY_TRAP")
+                        for x in disq)
+                    and str(getattr(config, "TURNKEY_TRAP_MODO", "review")
+                            or "review").strip().lower() == "reject")
+        verdict = AUTO_REJECT if rechazar else HIGH_FRICTION_REVIEW
+        score = min(score, max(0, umbral - 1))
     elif altas:
         verdict = HIGH_FRICTION_REVIEW
         score = min(score, max(0, umbral - 1))
@@ -993,16 +1426,29 @@ def evaluar(texto: str, contexto: Contexto | None = None) -> Diagnostico:
     )
 
     habilitado = verdict == CANDIDATE_RFQ
-    motivo = (
-        "Candidato a RFQ: fricción baja y score por encima del umbral."
-        if habilitado else
-        ("Rechazo automático: requisitos que un intermediario sin planta "
-         "propia no puede satisfacer."
-         if verdict == AUTO_REJECT else
-         ("Sin texto no se habilita el RFQ: todavía no hay nada que "
-          "evaluar." if not cuerpo else
-          "Fricción alta: revisión manual antes de redactar el RFQ."))
-    )
+    # El motivo, en el MISMO orden de antes: habilitado -> rechazo ->
+    # sin texto -> friccion alta. La rama de compuerta se inserta entre
+    # el rechazo y el resto, de modo que un aviso SIN compuertas sigue
+    # recibiendo exactamente el mismo texto de siempre.
+    if habilitado:
+        motivo = ("Candidato a RFQ: fricción baja y score por encima "
+                  "del umbral.")
+    elif not cuerpo:
+        motivo = ("Sin texto no se habilita el RFQ: todavía no hay nada "
+                  "que evaluar.")
+    elif criticas or verdict == AUTO_REJECT:
+        motivo = ("Rechazo automático: requisitos que un intermediario "
+                  "sin planta propia no puede satisfacer.")
+    elif disq:
+        motivo = ("Compuerta cerrada ("
+                  + ", ".join(str(x).split(":")[0] for x in disq)
+                  + "): revisar el expediente antes de sugerir RFQ.")
+    else:
+        motivo = "Fricción alta: revisión manual antes de redactar el RFQ."
+
+    # La confianza se calcula al final, cuando ya se sabe todo lo demas.
+    confianza = _confianza(cuerpo, gates, sweet["puntos"], ctx,
+                           len(criticas), len(altas))
 
     return Diagnostico(
         verdict=verdict,
@@ -1017,6 +1463,11 @@ def evaluar(texto: str, contexto: Contexto | None = None) -> Diagnostico:
         avisos=tuple(avisos),
         rfq_habilitado=habilitado,
         motivo_rfq=motivo,
+        # --- Fase 22: los cuatro campos nuevos ---
+        disqualifiers=disq,
+        warnings=tuple(gates.get("warnings") or ()),
+        confidence=confianza,
+        sweet_spot=int(sweet["puntos"]),
     )
 
 

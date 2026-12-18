@@ -794,3 +794,385 @@ def _resumen_cotizacion(items: list, logi: dict, tie: dict,
         partes.append("!" + ", ".join(aler[:3]))
     return " | ".join(partes)
 
+
+# ---------------------------------------------------------------------------
+# Fase 22: parser determinista del pliego.
+#
+# Tres problemas reales que este bloque existe para erradicar, y los tres
+# son de LECTURA, no de presentacion:
+#
+#   1. CANTIDADES ALUCINADAS. El resumen dice 500, el CLIN dice 10 y el
+#      DOR dice 500, y el bot cotiza 10 (o 500) sin decir que las tres
+#      fuentes no cuadran. Aqui las tres se leen POR SEPARADO y se
+#      cruzan; si discrepan, `qty_conflict` queda True con evidencia
+#      literal corta, y es friction_engine quien techa el score.
+#   2. ENMIENDAS SILENCIOSAS. SF 30, "Amendment 0002", "Rev. 3", "Addendum
+#      2" o un cierre cambiado: si el pliego que leimos no es el vigente,
+#      el RFQ sale mal y nadie se entera.
+#   3. PROVEEDORES GENERICOS. Sin pistas del expediente no se puede decir
+#      si Grainger sirve o no; con NSN, P/N, CAGE, marcas, JOTFOC y
+#      normas en la mano, si.
+#
+# Nada de esto toca `pliego_data` ni `extraccion_ejecutiva`: sus conjuntos
+# de claves estan fijados por la suite. Todo va en funciones nuevas y en
+# un contenedor nuevo, `paquete_pliego`, que es el que llama quien quiera
+# el paquete completo.
+# ---------------------------------------------------------------------------
+
+# Fila de tabla: | 0001 | descripcion | 500 | EA |
+# El pliego publicado en HTML trae los CLIN en tablas, no en lineas con
+# "CLIN 0001": sin esta forma la mitad de los avisos quedarian sin qty.
+_RE_CLIN_TABLA = re.compile(
+    r"^\s*\|?\s*(\d{3,4})\s*\|([^|\n]{3,200})\|\s*"
+    r"(\d{1,9})\s*\|\s*([A-Za-z]{1,8})\s*\|", re.M)
+
+# DOR / Delivery Order. Su cantidad manda aparte de la de los CLIN,
+# porque es la linea de un orden de compra ya emitido y no la del pliego.
+_RE_DOR = re.compile(
+    r"\b(?:DOR|delivery\s+order)\s*[:\-]?\s*(\d{3,4})?"
+    r"[^\n]{0,120}?\b(?:qty|quantity)\s*[:\-]?\s*(\d{1,9})\b", re.I)
+
+# Resumen declarado. Se exige la palabra "total": "Quantity: 500" suelto
+# en medio de una tabla es la cantidad de UNA linea, no la del pliego, y
+# tratarlo como resumen inventaria conflictos en media suite.
+_RE_RESUMEN_QTY = re.compile(
+    r"\b(?:total\s+(?:quantity|qty)|(?:quantity|qty)\s+total|"
+    r"total\s+number\s+of\s+(?:units|each))\s*[:\-]?\s*(\d{1,9})\b", re.I)
+
+# El Ship-To con su propia cantidad: "Ship to: Killeen, TX - 500 EA".
+_RE_SHIPTO_QTY = re.compile(
+    r"\bship\s+to\b[^\n]{0,160}?\b(\d{1,9})\s*"
+    r"(EA|EACH|UNITS?|BOX|BX|PK|SET|SETS|LOT|PCS|PIECE|PIECES)\b", re.I)
+
+# --- Enmiendas ---
+_RE_SF30 = re.compile(r"\bSF\s*[-\s]?30\b", re.I)
+_RE_ENMIENDA_NUM = re.compile(
+    r"\b(?:amendment|amd|addendum|mod(?:ification)?|rev(?:ision)?)"
+    r"\.?\s*[:\-]?\s*#?\s*(\d{1,4})\b", re.I)
+_RE_CAMBIO_FECHA = re.compile(
+    r"\b(?:revised?\s+(?:response\s+)?deadline|deadline\s+changed|"
+    r"closing\s+date\s+(?:changed|extended)|extended\s+to|"
+    r"new\s+(?:due|closing)\s+date)\b", re.I)
+
+# --- Entidades tecnicas ---
+_RE_CAGE = re.compile(r"\bCAGE\s*(?:code)?\s*[:\-]?\s*(\d{5,6})\b", re.I)
+_RE_PN_LIBRE = re.compile(
+    r"\b(?:part\s+(?:number|no\.?|n\.)|p\s*/\s*n\.?)\s*[:\-]?\s*"
+    r"([A-Z0-9][A-Z0-9\-/\.]{2,})", re.I)
+_RE_MARCA = re.compile(
+    r"\b(?:brand\s*name\s*(?:or\s*equal)?|manufacturer|mfr\.?|oem)\s*"
+    r"[:\-]\s*([A-Z][A-Za-z0-9&\.\- ]{2,40})", re.I)
+_RE_JOTFOC = re.compile(r"\bJOTFOC\b|\bjoint\s+off[-\s]?the[-\s]?shelf\b",
+                        re.I)
+_RE_NORMAS: tuple[tuple[str, re.Pattern], ...] = (
+    ("MIL-STD", re.compile(r"\bMIL-STD-\d+(?:[A-Z-]*)\b", re.I)),
+    ("MIL-PRF", re.compile(r"\bMIL-PRF-\w[\w-]*", re.I)),
+    ("MIL-STD-129", re.compile(r"\bMIL-STD-129\b", re.I)),
+    ("ASTM", re.compile(r"\bASTM[-\s]?\w[\w-]*", re.I)),
+    ("DFARS", re.compile(r"\bDFARS\b|\b252\.\d{3}-\d{3}\b", re.I)),
+    ("IUID", re.compile(r"\bIUID\b|252\.211-7003", re.I)),
+    ("ISO", re.compile(r"\bISO\s?\d{3,4}\b", re.I)),
+    ("SAE", re.compile(r"\bSAE[-\s](?:AS|AMS)\d+", re.I)),
+)
+
+
+def _numero(v) -> int | None:
+    try:
+        n = int(str(v).strip())
+    except (TypeError, ValueError):
+        return None
+    return n if n > 0 else None
+
+
+def clins_estructurados(texto: str) -> list[dict]:
+    """
+    Los CLIN del pliego con su cantidad, leidos por las TRES formas.
+
+    Linea ("CLIN 0001 | ... | 500 EA"), fila de tabla
+    ("| 0001 | ... | 500 | EA |") y DOR. Se mezclan y se deduplican por
+    numero de CLIN, con la primera fuente que lo trae: si la misma linea
+    aparece en dos formas, no se cuenta dos veces.
+
+    Nunca lanza y siempre devuelve lista. Un pliego sin CLIN no es un
+    error, es un pliego que hay que leer a mano.
+    """
+    cuerpo = str(texto or "")
+    if not cuerpo.strip():
+        return []
+    out: list[dict] = []
+    vistos: set = set()
+
+    def _mete(clin, qty, unidad, fuente, descripcion=""):
+        if clin in vistos:
+            return
+        vistos.add(clin)
+        out.append({
+            "clin": str(clin),
+            "qty": qty,
+            "unidad": str(unidad or "").upper(),
+            "fuente": fuente,
+            "descripcion": _corta(descripcion, 120),
+        })
+
+    # 1) La forma de linea, que ya existe para la extraccion ejecutiva.
+    for it in items_limpios(cuerpo):
+        _mete(it.get("clin"), _numero(it.get("qty")), it.get("unidad"),
+              "clin", it.get("descripcion") or "")
+
+    # 2) La forma de tabla, que es la que trae el HTML publicado.
+    for m in _RE_CLIN_TABLA.finditer(cuerpo):
+        _mete(m.group(1), _numero(m.group(3)), m.group(4), "tabla",
+              m.group(2))
+
+    # 3) El DOR, que es un orden ya emitido y no una linea del pliego.
+    for m in _RE_DOR.finditer(cuerpo):
+        clin = m.group(1) or ("DOR" + str(len(out) + 1))
+        _mete(clin, _numero(m.group(2)), "", "dor", "")
+
+    out.sort(key=lambda x: str(x["clin"]))
+    return out
+
+
+def conflicto_cantidad(texto: str) -> dict:
+    """
+    Las fuentes de cantidad cuadran? (`qty_conflict`)
+
+    Cruza los tres lugares donde un pliego declara cuantas piezas son:
+
+        clins     la suma de los CLIN / filas de tabla / DOR
+        resumen   "Total Quantity: 500"
+        shipto    "Ship to ... 500 EA"
+
+    Regla, y es la que evita el falso positivo caro: SOLO hay conflicto
+    cuando DOS fuentes presentes y con numero DISCREPAN. Con una sola
+    fuente no hay nada que cruzar, y declarar conflicto ahi descartaria
+    casi todos los pliegos buenos. Las que no traen numero no cuentan.
+
+    Devuelve siempre la misma forma, con la evidencia literal corta del
+    numero que mando en la fuente que gano, para que quien reciba el
+    aviso pueda abrir el pliego y verlo sin reinterpretar nada.
+    """
+    cuerpo = str(texto or "")
+    tope = int(getattr(config, "QTY_CONFLICT_EVIDENCIA_MAX", 90) or 90)
+    base = {"qty_conflict": False, "detalle": "", "evidencia": "",
+            "fuentes": {}, "clins": 0, "suma_clins": None,
+            "resumen": None, "shipto": None, "dor": None}
+    if not cuerpo.strip():
+        return base
+
+    clins = clins_estructurados(cuerpo)
+    con_qty = [c for c in clins if c.get("qty")]
+    suma = sum(int(c["qty"]) for c in con_qty) if con_qty else None
+
+    m_res = _RE_RESUMEN_QTY.search(cuerpo)
+    resumen = _numero(m_res.group(1)) if m_res else None
+
+    m_shp = _RE_SHIPTO_QTY.search(cuerpo)
+    shipto = _numero(m_shp.group(1)) if m_shp else None
+
+    m_dor = _RE_DOR.search(cuerpo)
+    dor = _numero(m_dor.group(2)) if m_dor else None
+
+    fuentes: dict[str, int] = {}
+    if suma is not None:
+        fuentes["suma de CLIN"] = suma
+    if resumen is not None:
+        fuentes["resumen declarado"] = resumen
+    if shipto is not None:
+        fuentes["Ship-To"] = shipto
+    if dor is not None and suma is None:
+        # El DOR solo entra como fuente independiente cuando no hay suma
+        # de CLIN: si la hay, el DOR ya esta contado dentro de ella y
+        # compararlo contra si mismo daria un conflicto inventado.
+        fuentes["DOR"] = dor
+
+    salida = dict(base)
+    salida.update({
+        "clins": len(clins),
+        "suma_clins": suma,
+        "resumen": resumen,
+        "shipto": shipto,
+        "dor": dor,
+        "fuentes": fuentes,
+    })
+
+    if len(fuentes) < 2:
+        return salida
+
+    valores = list(fuentes.values())
+    if len(set(valores)) == 1:
+        return salida
+
+    # Hay conflicto: se dice QUE no cuadra, con la letra del pliego.
+    orden = sorted(fuentes.items(), key=lambda kv: kv[1])
+    bajo, alto = orden[0], orden[-1]
+    detalle = (f"{bajo[0]} dice {bajo[1]:,} y {alto[0]} dice "
+               f"{alto[1]:,}; no se cotiza hasta aclararlo")
+    evidencia = _evidencia_cantidad(cuerpo, alto[1], tope)
+    if not getattr(config, "QTY_CONFLICT_ACTIVO", True):
+        # Apagado por entorno: se devuelve el diagnostico completo pero
+        # sin la bandera, para que el dato siga siendo util en el log.
+        salida.update({"qty_conflict": False,
+                       "detalle": detalle + " (QTY_CONFLICT apagado)",
+                       "evidencia": evidencia})
+        return salida
+    salida.update({"qty_conflict": True, "detalle": detalle,
+                   "evidencia": evidencia})
+    return salida
+
+
+def _evidencia_cantidad(cuerpo: str, valor: int, tope: int) -> str:
+    """
+    Un trozo LITERAL (max `tope` caracteres) alrededor del numero
+    discordante. Literal y corto a proposito: una parrafaseada deja de
+    ser comprobable, y sin comprobar no es evidencia, es una opinion.
+    """
+    patron = re.compile(r"\b%s\b" % re.escape(f"{valor:,}".replace(",", "")))
+    m = patron.search(cuerpo) or re.search(
+        r"\b%s\b" % re.escape(f"{valor:,}"), cuerpo)
+    if not m:
+        return ""
+    ini = max(0, m.start() - tope // 2)
+    fin = min(len(cuerpo), m.end() + tope // 2)
+    trozo = " ".join(cuerpo[ini:fin].split())
+    if len(trozo) > tope:
+        trozo = trozo[: max(0, tope - 3)].rstrip() + "..."
+    return trozo
+
+
+def enmiendas(texto: str) -> dict:
+    """
+    Las enmiendas y revisiones que el pliego declara (Fase 22).
+
+        hay         alguna referencia a enmienda/revision/addendum
+        sf30        trae el SF 30, que es el formulario de modificacion
+        numeros     los numeros detectados, ordenados y sin repetir
+        max         el numero mas alto (0 si no hay ninguno)
+        fecha       el cierre fue cambiado / extendido
+        texto       resumen literal corto, para el log y la ficha
+
+    Un aviso con enmienda no es un aviso malo: es un aviso cuyo pliego
+    vigente hay que volver a mirar antes de mandar un RFQ. Eso lo decide
+    friction_engine con AMENDMENT_HOLD; aqui solo se extrae el hecho.
+    """
+    cuerpo = str(texto or "")
+    salida = {"hay": False, "sf30": False, "numeros": [], "max": 0,
+              "fecha": False, "texto": ""}
+    if not cuerpo.strip():
+        return salida
+
+    sf30 = bool(_RE_SF30.search(cuerpo))
+    numeros: list[int] = []
+    for m in _RE_ENMIENDA_NUM.finditer(cuerpo):
+        n = _numero(m.group(1))
+        if n is not None and n not in numeros:
+            numeros.append(n)
+    numeros.sort()
+    fecha = bool(_RE_CAMBIO_FECHA.search(cuerpo))
+    numeros = numeros[:8]
+
+    if not (sf30 or numeros or fecha):
+        return salida
+
+    partes: list[str] = []
+    if sf30:
+        partes.append("SF 30")
+    if numeros:
+        partes.append("Amendment " + ", ".join(f"{n:04d}" for n in numeros))
+    if fecha:
+        partes.append("cierre cambiado")
+
+    salida.update({
+        "hay": True,
+        "sf30": sf30,
+        "numeros": numeros,
+        "max": max(numeros) if numeros else 0,
+        "fecha": fecha,
+        "texto": _corta("; ".join(partes), 90),
+    })
+    return salida
+
+
+def entidades_tecnicas(texto: str) -> dict:
+    """
+    Las pistas REALES del expediente: NSN, P/N, CAGE, marcas, JOTFOC y
+    normas (MIL-STD, ASTM, DFARS, IUID, ISO, SAE).
+
+    De aqui sale la decision de proveedor: con un NSN y un P/N en la
+    mano el mayorista busca y contesta; con un JOTFOC o un MIL-PRF
+    obligatorio, un Grainger cualquiera no sirve y hace falta el OEM o
+    su distribuidor autorizado.
+
+    Todo es lectura literal y lista. Nada se infiere: un campo vacio
+    significa "no esta escrito", que es distinto de "no existe".
+    """
+    cuerpo = str(texto or "")
+    salida = {"nsn": [], "pn": [], "cage": [], "marcas": [],
+              "jotfoc": False, "normas": []}
+    if not cuerpo.strip():
+        return salida
+
+    def _todos(patron, grupo=1, tope=8):
+        out = []
+        for m in patron.finditer(cuerpo):
+            v = str(m.group(grupo) or "").strip(" .,;:")
+            if v and v not in out:
+                out.append(v)
+            if len(out) >= tope:
+                break
+        return out
+
+    salida["nsn"] = _todos(_RE_NSN)
+    salida["pn"] = _todos(_RE_PN_LIBRE, tope=8)
+    salida["cage"] = _todos(_RE_CAGE, tope=4)
+    salida["marcas"] = [_corta(x, 40) for x in _todos(_RE_MARCA, tope=6)]
+    salida["jotfoc"] = bool(_RE_JOTFOC.search(cuerpo))
+
+    normas: list[str] = []
+    for nombre, patron in _RE_NORMAS:
+        if nombre in normas:
+            continue
+        m = patron.search(cuerpo)
+        if m:
+            normas.append(nombre)
+    salida["normas"] = normas
+    return salida
+
+
+def paquete_pliego(texto: str, contexto: dict | None = None) -> dict:
+    """
+    El paquete COMPLETO de lectura: lo de la Fase 21 mas lo de la 22.
+
+        items, logistica, tiempos, alertas, resumen   (Fase 21, igual)
+        cantidad     cruce CLIN / DOR / Ship-To con qty_conflict
+        enmiendas    SF 30, Amendment, Rev, Addendum, cierre cambiado
+        entidades    NSN, P/N, CAGE, marcas, JOTFOC, normas
+
+    Es el contenedor nuevo, y por eso existe: `extraccion_ejecutiva` no
+    puede ganar claves sin romper el contrato que ya fijo la suite. Quien
+    quiera la lectura corta sigue llamando a una; quien quiera decidir,
+    a esta. Nunca lanza.
+    """
+    try:
+        base = extraccion_ejecutiva(texto, contexto)
+    except Exception:                              # pragma: no cover
+        base = {"items": [], "logistica": {"ciudad": "", "estado": "",
+                                           "zip": "", "fob": ""},
+                "tiempos": {"cierre": "", "entrega_dias": None,
+                            "entrega_texto": ""},
+                "alertas": [], "resumen": ""}
+    cuerpo = str(texto or "")
+    try:
+        return dict(base, **{
+            "cantidad": conflicto_cantidad(cuerpo),
+            "enmiendas": enmiendas(cuerpo),
+            "entidades": entidades_tecnicas(cuerpo),
+        })
+    except Exception as e:                         # pragma: no cover
+        log.warning("pliego: el paquete completo fallo (%s); sale base", e)
+        return dict(base, **{
+            "cantidad": conflicto_cantidad(""),
+            "enmiendas": enmiendas(""),
+            "entidades": entidades_tecnicas(""),
+        })
+

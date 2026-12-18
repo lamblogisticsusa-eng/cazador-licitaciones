@@ -756,6 +756,161 @@ EXCLUDED_SERVICE_KEYWORDS: tuple = _lista(
      "janitorial", "repair service", "engraving", "ceremonial", "bespoke",
      "custom fabricated", "build to print", "made to order"))
 
+
+# ==========================================================================
+#  FASE 22: compuertas del broker, finanzas honestas y enrutamiento
+#
+#  Nada de esto esta hardcodeado en la logica: cada umbral es una variable
+#  de entorno con un defecto seguro. Apagado (False / 0) el comportamiento
+#  es EXACTAMENTE el de antes, que es la condicion para poder desplegar
+#  esto sin rehacer la suite.
+# ==========================================================================
+
+# --- TURNKEY_TRAP --------------------------------------------------------
+# El arquetipo que Kyomoto no quiere: "llave en mano". Senales de diseno,
+# demolicion, instalacion/integracion, shop drawings, as-built, RDT,
+# bonding o seguros de obra. Con UNA senal el aviso queda en aviso y su
+# score se techa en TURNKEY_TOPE_SCORE; con TURNKEY_SENALES_MIN o mas pasa
+# a disqualifier y su veredicto baja a MANUAL_REVIEW (o a REJECT si
+# TURNKEY_TRAP_MODO = "reject"). En NINGUN caso puede quedar en 100/100.
+TURNKEY_TRAP_ACTIVO = _bool("TURNKEY_TRAP_ACTIVO", True)
+TURNKEY_TRAP_MODO = os.getenv("TURNKEY_TRAP_MODO", "review").strip().lower()
+TURNKEY_SENALES_MIN = max(1, _int("TURNKEY_SENALES_MIN", 2))
+TURNKEY_TOPE_SCORE = _int("TURNKEY_TOPE_SCORE", 92)
+# Formulas, nunca palabras sueltas: "installation of the valve" es una
+# compra de repuestos, "field installation and integration" no.
+TURNKEY_SENALES: tuple = _lista(
+    "TURNKEY_SENALES",
+    ("design and construction", "design-build", "design/built", "turnkey",
+     "turn-key", "turn key", "demolition", "demolish", "abatement",
+     "removal of existing", "shop drawings", "as-built", "as built",
+     "build to print", "source controlled drawing", "field installation",
+     "on-site installation", "installation and integration",
+     "system integration", "system integration services",
+     "research and development", "prototyp", "performance bonding",
+     "payment bonding", "surety bond", "workers' compensation",
+     "workers compensation", "builders risk", "builder's risk",
+     "structural certification", "certified structural",
+     "reverse engineering", "per plan", "according to drawings",
+     "engineer of record", "design review"))
+
+# --- MULTI_CLIN_COMPLEXITY ----------------------------------------------
+# Mezclar suministro con servicio/instalacion en el mismo pliego, o traer
+# demasiados CLIN "NSP" (not separately priced), es el otro atajo para un
+# falso 100/100: el intermediario cotizaria la mitad de la tabla.
+MULTI_CLIN_COMPLEXITY_ACTIVO = _bool("MULTI_CLIN_COMPLEXITY_ACTIVO", True)
+MULTI_CLIN_CLINS_MAX = max(1, _int("MULTI_CLIN_CLINS_MAX", 6))
+MULTI_CLIN_NSP_MAX = max(0, _int("MULTI_CLIN_NSP_MAX", 3))
+MULTI_CLIN_PENALIZACION = _int("MULTI_CLIN_PENALIZACION", -14)
+
+# --- AMENDMENT_HOLD ------------------------------------------------------
+# Una enmienda posterior a la ingesta inicial significa que el pliego que
+# acabamos de leer puede no ser el vigente: antes de sugerir RFQ hay que
+# mirar el diferencial. Marca disqualifier AMENDMENT_HOLD, que es la forma
+# que este motor tiene de decir NEEDS_DIFF sin romper el vocabulario de
+# veredictos que ya usan store, Telegram y la suite.
+AMENDMENT_HOLD_ACTIVO = _bool("AMENDMENT_HOLD_ACTIVO", True)
+# "Amendment 0001" es casi siempre la primera modificacion de un aviso y
+# llega en el propio posting; a partir de este numero si es historia.
+AMENDMENT_NUM_MIN = max(1, _int("AMENDMENT_NUM_MIN", 2))
+
+# --- SCALE_GUARD ---------------------------------------------------------
+# Volumen o valor por encima de lo que intermediar tiene sentido. Los dos
+# van en 0 = APAGADO, porque el umbral operativo lo define el operador y
+# un numero inventado aqui descartaria avisos buenos sin que nadie lo
+# haya pedido. MONTO_SIMPLIFICADO_USD ya cubre el techo de compra
+# simplificada; esto es para el techo de INTERMEDIACION.
+SCALE_GUARD_MONTO_USD = _float("SCALE_GUARD_MONTO_USD", 0.0)
+SCALE_GUARD_QTY_MAX = _int("SCALE_GUARD_QTY_MAX", 0)
+# "alerta" deja el aviso vivo con un warning; "descarte" lo manda a
+# disqualifier. Por defecto alerta: un umbral activado por error tiene
+# que costar una lectura, no un aviso perdido.
+SCALE_GUARD_MODO = os.getenv("SCALE_GUARD_MODO", "alerta").strip().lower()
+
+# --- Conflictos de cantidad ---------------------------------------------
+# CLIN vs DOR vs Ship-To: si las tres fuentes no cuadran, el qty que se
+# cotiza es una apuesta. Nunca se arregla en silencio: se marca
+# qty_conflict, se adjunta evidencia literal y se techa el score.
+QTY_CONFLICT_ACTIVO = _bool("QTY_CONFLICT_ACTIVO", True)
+QTY_CONFLICT_TOPE_SCORE = _int("QTY_CONFLICT_TOPE_SCORE", 69)
+QTY_CONFLICT_EVIDENCIA_MAX = max(40, _int("QTY_CONFLICT_EVIDENCIA_MAX", 90))
+
+# --- Finanzas honestas ---------------------------------------------------
+# Reserva de friccion sobre el margen ESTIMADO. El factoring (3,5%) es el
+# unico coste fijo real; el resto de la friccion (FOB Destination, IUID /
+# DFARS, plazos largos, enmiendas) es donde se va el margen de un
+# intermediario. Se descuenta en `ganancia_neta_ajustada_usd` y
+# `margen_neto_ajustado_pct`: `ganancia_neta_usd` y `margen_neto_porcentaje`
+# NO se tocan, porque contra ellos cierran hard_reject, prioridad y el
+# diamante, y cambiarlos aqui seria cambiar el filtro de negocio por
+# detrases de su espalda.
+FRICCION_MARGEN_ACTIVO = _bool("FRICCION_MARGEN_ACTIVO", True)
+FRICCION_FOB_DESTINO_PCT = _float("FRICCION_FOB_DESTINO_PCT", 0.5)
+FRICCION_IUID_DFARS_PCT = _float("FRICCION_IUID_DFARS_PCT", 1.0)
+FRICCION_PLAZO_LARGO_DIAS = _int("FRICCION_PLAZO_LARGO_DIAS", 60)
+FRICCION_PLAZO_LARGO_PCT = _float("FRICCION_PLAZO_LARGO_PCT", 0.75)
+FRICCION_ENMIENDA_PCT = _float("FRICCION_ENMIENDA_PCT", 1.0)
+FRICCION_TOPE_PCT = _float("FRICCION_TOPE_PCT", 5.0)
+
+# --- Sweet spot de joyas -------------------------------------------------
+# 1-3 CLIN, NSN/P/N claro, empaque comercial, entrega directa sin obra,
+# set-aside acotado y Nonmanufacturer Rule viable. Va en su propio eje
+# (`sweet_spot`, 0-100) y NO dentro de `score`, porque `score` esta
+# fijado por la suite en valores concretos (90, 85, 100) y meter un bonus
+# nuevo ahi seria cambiar el contrato para adaptarlo al codigo nuevo.
+# SWEET_SPOT_EN_SCORE = True lo pliega al score para quien quiera el
+# criterio unico.
+SWEET_SPOT_EN_SCORE = _bool("SWEET_SPOT_EN_SCORE", False)
+SWEET_SPOT_MINIMO = _int("SWEET_SPOT_MINIMO", 70)
+SWEET_SPOT_BONUS = _int("SWEET_SPOT_BONUS", 10)
+
+# --- Kill-list de distribuidores ----------------------------------------
+# Los mayoristas genericos (Grainger, McMaster-Carr, Zoro, Platt, ...) van
+# bien para un repuesto con NSN y mal para equipo a medida o bajo norma
+# pesada: no fabrican, no califican y no pueden firmar un certificado.
+# Con las pistas del expediente (JOTFOC, OEMs, P/N, NSN, normas) en la
+# mano, la decision deja de ser una opinion.
+KILL_LIST_ACTIVO = _bool("KILL_LIST_ACTIVO", True)
+# Senales de fabricacion especial que, por SI SOLAS, activan la kill-list.
+KILL_LIST_SENALES: tuple = _lista(
+    "KILL_LIST_SENALES",
+    ("build to print", "build-to-print", "source controlled drawing",
+     "source-controlled drawing", "per engineering drawing",
+     "shop drawings", "as-built drawings", "made to order",
+     "fabricated to order", "bespoke", "custom fabricated",
+     "one of a kind", "reverse engineering", "first article",
+     "qualification testing", "per plan"))
+# Normas pesadas: con UNA sola alcanza. Son certificaciones que un
+# mayorista no puede emitir, y sugerirlo ahi es mandar al usuario a un
+# proveedor que ya sabe que va a decir que no.
+KILL_LIST_NORMAS: tuple = _lista(
+    "KILL_LIST_NORMAS",
+    ("MIL-PRF", "MIL-SPEC", "MIL-STD-130", "MIL-STD-129", "QPL", "QML",
+     "DFARS", "IUID", "JOTFOC", "SOURCE CONTROLLED"))
+
+# --- Enrutamiento por canal ---------------------------------------------
+# shortlist: solo RFQ_READY validados (verdict CANDIDATE_RFQ sin
+#            disqualifiers).
+# audit:     cortes, conflictos y descartes de las compuertas nuevas.
+# Los dos vacios = el comportamiento de siempre: todo por TELEGRAM_CHAT_ID.
+TELEGRAM_CANAL_SHORTLIST = os.getenv("TELEGRAM_CANAL_SHORTLIST", "").strip()
+TELEGRAM_CANAL_AUDIT = os.getenv("TELEGRAM_CANAL_AUDIT", "").strip()
+ENRUTAR_POR_VEREDICTO = _bool("ENRUTAR_POR_VEREDICTO", True)
+# Diferencia minima de puntos porcentuales para ensenar el margen con
+# friccion en la ficha. Por debajo de esto no es una decision, es ruido:
+# un "con friccion 8,4% (sin reserva 8,9%)" no cambia nada. En 0 se
+# muestra siempre que exista el numero.
+TELEGRAM_MARGEN_AJUSTADO_MIN_PCT = _float("TELEGRAM_MARGEN_AJUSTADO_MIN_PCT",
+                                          1.0)
+
+# --- Memoria local de descartes -----------------------------------------
+# Por notice_id + huella del motivo: si el MISMO aviso vuelve a caer por
+# el MISMO motivo y su texto no ha cambiado, no se vuelve a alertar. Solo
+# afecta a los cortes de las compuertas de la Fase 22, asi que un aviso
+# que hoy se notifica sigue notificandose igual.
+MEMORIA_DESCARTES_ACTIVA = _bool("MEMORIA_DESCARTES_ACTIVA", True)
+MEMORIA_DESCARTES_DIAS = max(1, _int("MEMORIA_DESCARTES_DIAS", 30))
+
 # Base de la API publica. Se puede apuntar a otro espejo sin tocar codigo,
 # y es lo que usan los tests para no salir de la maquina.
 USASPENDING_URL = os.getenv("USASPENDING_URL", "https://api.usaspending.gov")

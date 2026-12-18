@@ -1200,9 +1200,288 @@ def _historial_favorable(precios) -> bool | None:
     return str(precios.get("tendencia") or "").upper() != "BAJA"
 
 
+def _paquete_de(opp: dict, descripcion: str, corpus: str) -> dict:
+    """
+    El paquete de LECTURA del pliego (Fase 22). Nunca lanza.
+
+    Es el mismo texto que arma `_diagnostico` (descripcion + corpus +
+    pliego largo) leido por `pliego.paquete_pliego`: cantidades
+    cruzadas, enmiendas y entidades tecnicas. Se calcula una sola vez en
+    `_analizar` y se pasa a los dos consumidores, para que el diagnostico
+    y la ficha no puedan decir dos cosas distintas sobre el mismo
+    documento.
+
+    Si algo falla se devuelve la forma vacia completa: un paquete sin
+    leer es un aviso sin pruebas, no un aviso roto.
+    """
+    try:
+        import pliego
+        texto = "\n\n".join(
+            p for p in (
+                str(descripcion or "").strip(),
+                str(corpus or "").strip(),
+                _pliego_largo(opp, descripcion),
+            ) if p
+        )
+        return pliego.paquete_pliego(texto)
+    except Exception as e:
+        log.info("paquete de pliego: no se pudo leer (%s); sale vacio", e)
+    try:
+        import pliego
+        return pliego.paquete_pliego("")
+    except Exception:                          # pragma: no cover
+        return {
+            "items": [], "logistica": {"ciudad": "", "estado": "", "zip": "",
+                                       "fob": ""},
+            "tiempos": {"cierre": "", "entrega_dias": None,
+                        "entrega_texto": ""},
+            "alertas": [], "resumen": "",
+            "cantidad": {"qty_conflict": False, "detalle": "", "evidencia": "",
+                         "fuentes": {}, "clins": 0, "suma_clins": None,
+                         "resumen": None, "shipto": None, "dor": None},
+            "enmiendas": {"hay": False, "sf30": False, "numeros": [], "max": 0,
+                          "fecha": False, "texto": ""},
+            "entidades": {"nsn": [], "pn": [], "cage": [], "marcas": [],
+                          "jotfoc": False, "normas": []},
+        }
+
+
+def _analisis_previo(opp: dict) -> dict:
+    """
+    El analisis que ya tenemos de ESTE aviso, o {}. Nunca lanza.
+
+    Se usa para una sola cosa y es la que importa: saber si la enmienda
+    que acabamos de ver es POSTERIOR a nuestra ingesta inicial. Sin este
+    comparativo solo se puede mirar el numero de la enmienda, que es una
+    aproximacion; con el, es un hecho.
+
+    `store` se importa dentro de la funcion y con try: este modulo no
+    tiene por que saber que hay una base detras, y una base caida no
+    puede tumbar el analisis de un aviso.
+    """
+    nid = str((opp or {}).get("noticeId") or "").strip()
+    if not nid:
+        return {}
+    try:
+        import store
+        previo = store.leer_analisis_id(nid)
+        return previo if isinstance(previo, dict) else {}
+    except Exception:                          # pragma: no cover
+        return {}
+
+
+def _enmienda_posterior(opp: dict, enm: dict) -> tuple[bool, str]:
+    """
+    Hay enmienda POSTERIOR a la ingesta inicial? (AMENDMENT_HOLD)
+
+    Tres pruebas, de la mas fuerte a la mas debil, y las tres en este
+    orden a proposito:
+
+    1. Teniamos un analisis previo y el conjunto de enmiendas CRECIO:
+       eso es, literalmente, una enmienda posterior a nuestra ingesta.
+    2. Teniamos analisis previo y el conjunto NO cambio: no hay diff
+       nuevo, y volver a marcarlo cada barrido seria re-alertar basura
+       identica, que es justo lo que no se quiere.
+    3. No hay analisis previo (primera vez que vemos el aviso): se juzga
+       por el numero. `AMENDMENT_NUM_MIN` (2 por defecto) separa
+       "Amendment 0001", que es casi siempre la primera modificacion que
+       trae el propio posting, de una enmienda de verdad. El SF 30 y un
+       cierre cambiado cuentan siempre.
+
+    Devuelve (bandera, texto literal corto) y nunca lanza.
+    """
+    if not isinstance(enm, dict) or not enm.get("hay"):
+        return False, ""
+    try:
+        minimo = int(getattr(config, "AMENDMENT_NUM_MIN", 2))
+    except (TypeError, ValueError):            # pragma: no cover
+        minimo = 2
+
+    actual = set()
+    for n in (enm.get("numeros") or []):
+        try:
+            actual.add(int(n))
+        except (TypeError, ValueError):
+            continue
+    sf30 = bool(enm.get("sf30"))
+    fecha = bool(enm.get("fecha"))
+    maximo = max(actual) if actual else 0
+
+    previo = _analisis_previo(opp)
+    if previo:
+        enm_previa = previo.get("enmiendas")
+        enm_previa = enm_previa if isinstance(enm_previa, dict) else {}
+        nums_previos = set()
+        for n in (enm_previa.get("numeros") or []):
+            try:
+                nums_previos.add(int(n))
+            except (TypeError, ValueError):
+                continue
+        nuevo = (actual - nums_previos) or (sf30 and not enm_previa.get("sf30"))
+        if nuevo:
+            faltan = ", ".join(f"{n:04d}" for n in sorted(nuevo))
+            return True, (f"enmienda {faltan} posterior a la ingesta inicial"
+                          + ("; SF 30" if sf30 else ""))
+        # Analisis previo y sin novedad: no hay diff nuevo.
+        return False, ""
+
+    partes: list[str] = []
+    if sf30:
+        partes.append("SF 30")
+    if maximo >= minimo:
+        partes.append(f"Amendment {maximo:04d}")
+    if fecha:
+        partes.append("cierre cambiado")
+    if not partes:
+        return False, ""
+    return True, ("; ".join(partes)
+                  + " (sin registro previo: verificar el pliego vigente)")
+
+
+def _reserva_friccion(pkg: dict, valor=None) -> tuple[float, list[str]]:
+    """
+    La reserva de friccion sobre el margen ESTIMADO (Fase 22).
+
+    El factoring (3,5%) es el UNICO coste fijo y conocido; el resto del
+    margen de un intermediario se lo comen la friccion logistica y
+    normativa, que no es un porcentaje fijo sino algo que se puede LEER
+    del pliego: FOB Destination hay que transportarlo, IUID/DFARS hay que
+    etiquetar y documentar, un plazo largo inmoviliza capital, y una
+    enmienda obliga a rehacer la cotizacion.
+
+    Devuelve (porcentaje, motivos). El porcentaje va limitado a
+    `FRICCION_TOPE_PCT` para que la reserva no se come el margen entero:
+    esto es un colchon, no un veto. `ganancia_neta_usd` y
+    `margen_neto_porcentaje` NO se tocan (son los que cierran
+    hard_reject, prioridad y el diamante); lo que sale aqui es
+    `ganancia_neta_ajustada_usd` y `margen_neto_ajustado_pct`, que son
+    los numeros que se ensenan y se juzgan a partir de ahora.
+
+    Nunca lanza.
+    """
+    if not getattr(config, "FRICCION_MARGEN_ACTIVO", True):
+        return 0.0, []
+    d = pkg if isinstance(pkg, dict) else {}
+
+    def _pct(nombre: str) -> float:
+        try:
+            v = float(getattr(config, nombre, 0.0) or 0.0)
+        except (TypeError, ValueError):        # pragma: no cover
+            return 0.0
+        return max(0.0, v)
+
+    pct = 0.0
+    motivos: list[str] = []
+
+    logistica = d.get("logistica") if isinstance(d.get("logistica"), dict) \
+        else {}
+    fob = str(logistica.get("fob") or "").strip().lower()
+    # "Destination", "FOB Destination" o "fob destination" cuentan igual:
+    # el lector de pliego guarda el grupo capturado con la primera letra
+    # en mayuscula, y quien monto el paquete a mano puede traer la frase
+    # entera. Que la comparacion dependa de la forma exacta seria dejar
+    # el descuento al azar del formato.
+    if "destination" in fob:
+        v = _pct("FRICCION_FOB_DESTINO_PCT")
+        if v:
+            pct += v
+            motivos.append(f"FOB Destination (+{v:g}%)")
+
+    ent = d.get("entidades") if isinstance(d.get("entidades"), dict) else {}
+    normas = [str(x).upper() for x in (ent.get("normas") or [])]
+    if "IUID" in normas or "DFARS" in normas:
+        v = _pct("FRICCION_IUID_DFARS_PCT")
+        if v:
+            pct += v
+            motivos.append("IUID / DFARS (+%g%%)" % v)
+
+    tiempos = d.get("tiempos") if isinstance(d.get("tiempos"), dict) else {}
+    dias = tiempos.get("entrega_dias")
+    try:
+        dias_n = int(dias) if dias is not None else 0
+    except (TypeError, ValueError):
+        dias_n = 0
+    tope_dias = int(getattr(config, "FRICCION_PLAZO_LARGO_DIAS", 60) or 60)
+    if dias_n > 0 and tope_dias > 0 and dias_n >= tope_dias:
+        v = _pct("FRICCION_PLAZO_LARGO_PCT")
+        if v:
+            pct += v
+            motivos.append(f"plazo {dias_n} dias (+{v:g}%)")
+
+    enm = d.get("enmiendas") if isinstance(d.get("enmiendas"), dict) else {}
+    if enm.get("hay"):
+        v = _pct("FRICCION_ENMIENDA_PCT")
+        if v:
+            pct += v
+            motivos.append("enmienda pendiente (+%g%%)" % v)
+
+    tope = _pct("FRICCION_TOPE_PCT")
+    if tope > 0 and pct > tope:
+        motivos.append(f"tope de reserva {tope:g}% (iba por {pct:g}%)")
+        pct = tope
+    return round(pct, 3), motivos
+
+
+def _referencia_vs_presupuesto(precios: dict, valor=None) -> dict:
+    """
+    Separa DOS numeros que no son el mismo y que antes se leian igual.
+
+        usaspending_psc_median  lo que ha pagado el mercado por esta
+                                clase en los ultimos 36 meses. Es una
+                                REFERENCIA HISTORICA y nunca un
+                                presupuesto: no dice cuanto pone el
+                                gobierno en ESTA licitacion, ni cuanto
+                                cuesta la pieza, porque USAspending
+                                publica montos de contrato agregados y
+                                no precios unitarios.
+        estimated_igce          el presupuesto de ESTA licitacion: el
+                                monto publicado en el aviso. Si no lo
+                                publicaron, va None y se dice que no
+                                esta publicado.
+
+    La separacion es el requisito entero: con las dos cifras mezcladas
+    en un solo campo, el margen se calculaba contra una media de
+    contratos de tres anios y salia un porcentaje que no significaba
+    nada.
+
+    La clave lleva `_median` porque es la ranura de la referencia
+    historica en el contrato de datos; el valor que hay de verdad en
+    USAspending es `monto_medio_usd`, la MEDIA de montos de contrato de
+    la clase, y `usaspending_es_presupuesto = False` es lo que impide
+    leerla como IGCE aunque alguien solo mire la clave.
+    """
+    ref = None
+    fuente = "USAspending.gov - monto medio de contrato por clase (36 meses)"
+    try:
+        ref = _num((precios or {}).get("monto_medio_usd"))
+    except Exception:                          # pragma: no cover
+        ref = None
+
+    presupuesto = None
+    if valor:
+        try:
+            v = float(valor)
+            presupuesto = v if v > 0 else None
+        except (TypeError, ValueError):
+            presupuesto = None
+
+    if presupuesto is not None:
+        igce_fuente = "publicado en el aviso"
+    else:
+        igce_fuente = "sin presupuesto publicado (evaluar cotizacion)"
+
+    return {
+        "usaspending_psc_median": ref,
+        "usaspending_psc_median_fuente": fuente if ref is not None else "",
+        "usaspending_es_presupuesto": False,
+        "estimated_igce": presupuesto,
+        "igce_fuente": igce_fuente,
+    }
+
+
 def _diagnostico(opp: dict, descripcion: str, corpus: str, *,
                  unidad: str = "", monto=None, margen_neto=None,
-                 precios=None) -> dict:
+                 precios=None, paquete: dict | None = None) -> dict:
     """
     El juicio de friccion y viabilidad (Fase 9), ya en su forma JSON.
 
@@ -1233,6 +1512,18 @@ def _diagnostico(opp: dict, descripcion: str, corpus: str, *,
             ) if p
         )
         a = opp if isinstance(opp, dict) else {}
+        # --- Fase 22: lo que el parser determinista ya sabia ---
+        # El paquete viene de fuera si quien llama lo calculo (es el
+        # caso real: `_analizar` lo calcula una vez y lo comparte); si
+        # llega vacio se calcula aqui, para que las llamadas directas
+        # de la suite sigan recibiendo el diagnostico completo.
+        pkg = paquete if isinstance(paquete, dict) and paquete else _paquete_de(
+            a, descripcion, corpus)
+        cant = pkg.get("cantidad") if isinstance(pkg.get("cantidad"), dict) \
+            else {}
+        enm = pkg.get("enmiendas") if isinstance(pkg.get("enmiendas"), dict) \
+            else {}
+        enm_hay, enm_texto = _enmienda_posterior(a, enm)
         contexto = friction_engine.Contexto(
             titulo=str(a.get("title") or ""),
             agencia=str(a.get("fullParentPathName") or ""),
@@ -1245,8 +1536,17 @@ def _diagnostico(opp: dict, descripcion: str, corpus: str, *,
             historial_favorable=_historial_favorable(precios),
             naics=str(a.get("naicsCode") or ""),
             psc=str(a.get("classificationCode") or ""),
+            qty_conflict=bool(cant.get("qty_conflict")),
+            evidencia_qty=str(cant.get("detalle") or "")
+            or str(cant.get("evidencia") or ""),
+            enmienda=bool(enm_hay),
+            enmienda_texto=str(enm_texto or enm.get("texto") or ""),
         )
-        return friction_engine.evaluar(texto, contexto).a_dict()
+        salida = friction_engine.evaluar(texto, contexto).a_dict()
+        # La lectura viaja con el juicio, para que Telegram y el registro
+        # no tengan que recomputarla ni discrepar sobre el mismo pliego.
+        salida["pliego"] = pkg
+        return salida
     except Exception as e:
         log.warning("analisis: el motor de friccion no pudo evaluar (%s); "
                     "el aviso sale sin diagnostico", e)
@@ -1736,7 +2036,88 @@ def analizar(
             "Certeza financiera %s para %s: %s", certeza_financiera,
             str(opp.get("noticeId"))[:8], "; ".join(certeza_motivos))
 
+    # --- Fase 22: la LECTURA del pliego, calculada UNA sola vez ---
+    #
+    # Se calcula aqui y no dos veces abajo: el diagnostico y la ficha
+    # tienen que mirar el MISMO documento, y dos llamadas independientes
+    # a la cache del pliego son dos oportunidades de que discrepen en un
+    # barrido con la API a medias.
+    paquete = _paquete_de(opp, descripcion, corpus)
+
+    # --- Fase 22: reserva de friccion sobre el margen estimado ---
+    #
+    # El factoring es el unico coste fijo; el resto (FOB Destination,
+    # IUID/DFARS, plazo largo, enmienda) se LEE del pliego y se aparta.
+    # `ganancia_neta_usd` y `margen_neto_porcentaje` quedan intactos:
+    # contra ellos cierran hard_reject, prioridad y el diamante, y
+    # cambiarlos aqui seria cambiar el filtro de negocio por detras de su
+    # espalda. Lo nuevo son `ganancia_neta_ajustada_usd` y
+    # `margen_neto_ajustado_pct`, que son los que se ensenan.
+    reserva_pct, reserva_motivos = (0.0, [])
+    try:
+        reserva_pct, reserva_motivos = _reserva_friccion(paquete, valor)
+    except Exception as e:                     # pragma: no cover
+        log.info("reserva de friccion: no se pudo calcular (%s)", e)
+    reserva_usd = None
+    if valor and reserva_pct:
+        try:
+            reserva_usd = float(valor) * reserva_pct / 100.0
+        except (TypeError, ValueError):
+            reserva_usd = None
+    ganancia_ajustada = None
+    if ganancia_neta is not None:
+        ganancia_ajustada = ganancia_neta - (reserva_usd or 0.0)
+    margen_ajustado = None
+    if valor and ganancia_ajustada is not None:
+        try:
+            margen_ajustado = ganancia_ajustada / float(valor) * 100.0
+        except (TypeError, ValueError, ZeroDivisionError):
+            margen_ajustado = None
+    if reserva_motivos:
+        log.info(
+            "Reserva de friccion %s%% (%s) para %s: margen neto %.1f%% -> "
+            "ajustado %s", reserva_pct, "; ".join(reserva_motivos),
+            str(opp.get("noticeId"))[:8], margen_neto or 0.0,
+            f"{margen_ajustado:.1f}%" if margen_ajustado is not None else "?")
+
+    # --- Fase 22: la referencia historica NO es el presupuesto ---
+    ref_fin = _referencia_vs_presupuesto(precios, valor)
+
+    # --- Fase 22: kill-list contextual de distribuidores ---
+    #
+    # Se decide AQUI, con el texto y las entidades del expediente ya
+    # leidos, y no en Telegram: quitar un proveedor es una decision de
+    # contenido y tiene que viajar en el analisis, igual que el
+    # diagnostico. Con el pliego pidiendo fabricacion especial o norma
+    # pesada, los mayoristas genericos se van y entran las pistas del
+    # propio expediente (OEM, P/N, NSN, CAGE). Apagado con
+    # KILL_LIST_ACTIVO = False es la lista de siempre, literal.
+    kill = {"activo": False, "motivo": "", "senales": [], "genericos": [],
+            "candidatos": _candidatos(datos.get("distribuidores_candidatos")),
+            "pistas": []}
+    try:
+        import distribuidores as _dist
+        entidades_pkg = paquete.get("entidades") \
+            if isinstance(paquete.get("entidades"), dict) else {}
+        kill = _dist.kill_list(
+            texto="\n\n".join(
+                p for p in (str(descripcion or "").strip(),
+                            str(corpus or "").strip()) if p),
+            entidades=entidades_pkg,
+            candidatos=_candidatos(datos.get("distribuidores_candidatos")),
+            producto=_limpiar_ia(datos.get("producto"))[:80],
+        )
+        if kill.get("activo"):
+            log.info(
+                "Kill-list activa para %s (%s); quitados: %s",
+                str(opp.get("noticeId"))[:8], kill.get("motivo"),
+                ", ".join(kill.get("genericos") or []) or "nada")
+    except Exception as e:                      # pragma: no cover
+        log.info("kill-list: no se pudo evaluar (%s); sale la lista de siempre",
+                 e)
+
     # --- Diagnostico de friccion y viabilidad (Fase 9) ---
+    #
     # Se calcula aqui y no en Telegram porque es un JUICIO con reglas, no
     # una presentacion: tiene que viajar en el analisis, y porque lo que
     # decide si el RFQ se redacta o no no puede vivir en el modulo que
@@ -1748,7 +2129,8 @@ def analizar(
                                unidad=unidad_medida,
                                monto=valor,
                                margen_neto=margen_neto,
-                               precios=precios)
+                               precios=precios,
+                               paquete=paquete)
     # Fase 12: la capa de oportunidad, calculada aparte y con su propio
     # paquete de texto. `diagnostico` de arriba queda IDENTICO: si este
     # bloque revienta, el aviso sale con diagnostico y sin diamante.
@@ -1807,6 +2189,28 @@ def analizar(
         "costo_factoring_usd": factoring,
         "ganancia_neta_usd": ganancia_neta,
         "margen_neto_porcentaje": margen_neto,
+        # --- Fase 22: el margen con la friccion apartada ---
+        # Los dos de arriba NO cambian: son los que usan hard_reject,
+        # prioridad y el diamante. Estos dos son el numero que se ensena
+        # y el que se juzga a partir de ahora, con la reserva de friccion
+        # (FOB Destination, IUID/DFARS, plazo largo, enmienda) descontada
+        # de una vez.
+        "reserva_friccion_pct": (None if not reserva_pct else reserva_pct),
+        "reserva_friccion_usd": reserva_usd,
+        "reserva_friccion_motivos": reserva_motivos,
+        "ganancia_neta_ajustada_usd": ganancia_ajustada,
+        "margen_neto_ajustado_pct": margen_ajustado,
+        # --- Fase 22: referencia historica VS presupuesto del aviso ---
+        # Dos numeros que NO son el mismo y que antes se leian igual.
+        # `usaspending_psc_median` es lo que ha pagado el mercado por
+        # esta clase en 36 meses (una REFERENCIA); `estimated_igce` es lo
+        # que pone el gobierno en ESTA licitacion. Con la primera
+        # tratada como presupuesto salian margenes contra una media de
+        # tres anios, que es un numero sin sentido.
+        **ref_fin,
+        # La lectura determinista del pliego, para que Telegram y el
+        # registro no la recomputen ni discrepen sobre el mismo documento.
+        "pliego": paquete,
         # --- Fase 15: flete, presupuesto publicado y puntaje comercial ---
         # Los tres viajan en el analisis por la misma razon que los
         # escenarios y el diagnostico: son datos con los que se DECIDE
@@ -1883,7 +2287,13 @@ def analizar(
     "query_google_proveedores": _limpiar_ia(
         str(datos.get("query_google_proveedores") or "").replace('"', "").replace(",", " ")
     )[:90].strip(),
-        "distribuidores_candidatos": _candidatos(datos.get("distribuidores_candidatos")),
+        "distribuidores_candidatos": kill.get("candidatos")
+        if isinstance(kill, dict) else
+        _candidatos(datos.get("distribuidores_candidatos")),
+        # Fase 22: que se filtro y por que, para que la ficha pueda
+        # decir "se quitaron 2 genericos porque el pliego pide MIL-PRF"
+        # en vez de ensenar una lista mas corta sin explicacion.
+        "kill_list": kill,
         "margen_por_distribuidor": _limpiar_ia(datos.get("margen_por_distribuidor"))[:600],
         "nivel_riesgo": _limpiar_ia(datos.get("nivel_riesgo") or "medio").lower()[:10],
         "preguntas_criticas": _lista(datos.get("preguntas_criticas")),

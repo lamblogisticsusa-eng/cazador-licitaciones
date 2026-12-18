@@ -1784,6 +1784,132 @@ def _cabecera_score(a: dict) -> list[str]:
             f"| {_esc(set_aside[:44])}", ""]
 
 
+def _tupla_corta(v, tope: int = 4) -> list[str]:
+    """Una lista de cadenas legible, o []. Nunca lanza."""
+    if not isinstance(v, (list, tuple)):
+        return []
+    out = []
+    for x in v[:tope]:
+        t = " ".join(str(x).split())
+        if t:
+            out.append(t)
+    return out
+
+
+def _a_num(v) -> float | None:
+    """Un numero del analisis, o None si no lo es. Nunca lanza."""
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return None
+    if v != v or abs(v) == float("inf"):
+        return None
+    return float(v)
+
+
+def _bloque_broker(a: dict) -> list[str]:
+    """
+    El bloque del BROKER: compuertas, avisos y el margen con friccion.
+
+    Va JUSTO DETRAS del diagnostico y antes del resumen financiero, que
+    es donde se lee: despues de saber si el aviso merece la pena y antes
+    de mirar las cifras, que es el orden en que se decide.
+
+    TRES reglas de forma, y las tres importan:
+
+    1. NO usa <pre>. El primer <pre> de la ficha es la tabla financiera
+       y contra esa se miden las columnas (test_formato) y el orden de
+       los bloques (test_rfq_telegram). Un <pre> aqui los desplazaria.
+    2. NO se pinta SI NADA hay que decir. Un registro anterior a la
+       Fase 22 no trae `disqualifiers`, `warnings` ni
+       `margen_neto_ajustado_pct`, y con los tres ausentes se devuelve
+       []: la ficha sale byte a byte igual que antes. Esa es la
+       condicion para poder desplegar esto sin rehacer la suite.
+    3. El margen ajustado solo se muestra cuando la reserva le mueve al
+       menos `TELEGRAM_MARGEN_AJUSTADO_MIN_PCT` puntos: un "con friccion
+       8,4% (sin reserva 8,9%)" no es una decision, es ruido. El
+       umbral es de config y en 0 muestra siempre.
+    """
+    diag = a.get("diagnostico")
+    d = diag if isinstance(diag, dict) else {}
+    dq = _tupla_corta(d.get("disqualifiers"), 4)
+    w = _tupla_corta(d.get("warnings"), 3)
+
+    ajustado = _a_num(a.get("margen_neto_ajustado_pct"))
+    neto = _a_num(a.get("margen_neto_porcentaje"))
+    try:
+        umbral_margen = float(getattr(config, "TELEGRAM_MARGEN_AJUSTADO_MIN_PCT",
+                                      1.0) or 0.0)
+    except (TypeError, ValueError):            # pragma: no cover
+        umbral_margen = 1.0
+    muestra_margen = (ajustado is not None and neto is not None
+                      and abs(ajustado - neto) >= umbral_margen)
+
+    if not dq and not w and not muestra_margen:
+        return []
+
+    L = ["<b>🧭 Broker</b>"]
+    for m in dq:
+        L.append(f"⛔ {_esc(m)}")
+    for m in w:
+        L.append(f"⚠️ {_esc(m)}")
+    if muestra_margen:
+        reserva = _a_num(a.get("reserva_friccion_usd"))
+        extra = f" · reserva {_usd(reserva)}" if reserva else ""
+        L.append(f"Margen con fricción: <b>{ajustado:.1f}%</b> "
+                 f"(sin reserva {neto:.1f}%){extra}")
+
+    conf = _a_num(d.get("confidence"))
+    sweet = _a_num(d.get("sweet_spot"))
+    pie: list[str] = []
+    if conf is not None:
+        pie.append(f"Confianza {conf * 100:.0f}%")
+    if sweet is not None:
+        pie.append(f"Sweet spot {int(sweet)}/100")
+    if pie:
+        L.append("<i>" + _esc(" · ".join(pie)) + "</i>")
+    return L
+
+
+def formatear_auditoria(cortes: list) -> str:
+    """
+    El aviso del canal de AUDITORIA (Fase 22): lo que cayo por compuerta.
+
+    Es una ficha DIFERENTE de la de siempre, y a proposito: aqui no hay
+    que convencer a nadie de nada, hay que poder diagnosticar en una
+    lectura rapida por que un lote salio corto. Por eso va en su propio
+    mensaje, con el motivo PRIMERO y el titulo solo de contexto.
+
+    Limite: 12 cortes por mensaje, que es lo que cabe holgadamente en
+    4096 caracteres con los motivos largos. Lo que no cabe queda en el
+    log, que es donde se mira cuando hace falta el detalle entero.
+    Nunca lanza.
+    """
+    try:
+        items = [c for c in (cortes or []) if isinstance(c, dict)]
+    except Exception:                          # pragma: no cover
+        items = []
+    if not items:
+        return ""
+
+    L = [f"🧾 <b>Auditoría: {len(items)} avisos no salieron</b>", ""]
+    for c in items[:12]:
+        nid = str(c.get("notice_id") or "")[:8]
+        titulo = " ".join(str(c.get("titulo") or "").split())[:56]
+        motivos = _tupla_corta(c.get("motivos"), 2)
+        motivo = "; ".join(motivos)[:150] or "compuerta sin detalle"
+        L.append(f"• <b>{_esc(nid)}</b> — {_esc(motivo)}")
+        if titulo:
+            L.append(f"   <i>{_esc(titulo)}</i>")
+    if len(items) > 12:
+        L.append(f"\n…y {len(items) - 12} más (ver el log)")
+    L.append("")
+    L.append("<i>Motivo primero, título después: esto se lee para "
+             "diagnosticar, no para decidir.</i>")
+    texto = "\n".join(L)
+    if len(texto) >= LIMITE_TELEGRAM - RESERVA:
+        texto = texto[: LIMITE_TELEGRAM - RESERVA - 3].rstrip() + "..."
+    return texto
+
+
 def formatear_analisis(a: dict) -> str:
     """
     La ficha, en formato ejecutivo.
@@ -1973,6 +2099,18 @@ def formatear_analisis(a: dict) -> str:
     _diag = _bloque_diagnostico(a)
     if _diag:
         L.extend(_diag)
+        L.append("")
+        L.append(_SEPARADOR)
+        L.append("")
+
+    # --- Compuertas del broker, margen ajustado y confianza (Fase 22) ---
+    # Entre el diagnostico y las cifras, que es donde se decide: despues
+    # de saber si el aviso merece la pena y antes de mirar el dinero.
+    # Devuelve [] cuando no hay nada que decir, que es lo que mantiene
+    # intacta la ficha de cualquier registro anterior a la Fase 22.
+    _broker = _bloque_broker(a)
+    if _broker:
+        L.extend(_broker)
         L.append("")
         L.append(_SEPARADOR)
         L.append("")
