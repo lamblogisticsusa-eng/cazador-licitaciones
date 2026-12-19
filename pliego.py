@@ -1176,3 +1176,51 @@ def paquete_pliego(texto: str, contexto: dict | None = None) -> dict:
             "entidades": entidades_tecnicas(""),
         })
 
+
+def firma_cambios(texto: str, paquete: dict | None = None) -> dict:
+    """
+    La firma de ESTE pliego, en tres campos (Fase 23).
+
+        enmiendas   el conjunto de numeros + SF 30 + "cierre cambiado"
+        cierre      la fecha de cierre tal como esta escrita
+        texto       el cuerpo normalizado, acotado
+
+    Son hashes cortos (16 hex) porque son identificadores y no documentos:
+    dos pliegos identicos colisionan y eso es exactamente lo que se
+    quiere. Sirven para una sola pregunta, que es la que el numero de
+    enmienda no contesta: **sigue siendo el mismo aviso?**
+
+    Un descartado puede cambiar de cierre o de alcance sin que aparezca
+    una enmienda nueva, y ahi mirar solo el numero hace que el "ya lo
+    vimos" sea falso. Con la firma, ese aviso deja de ser el mismo y
+    vuelve a la mesa.
+
+    Nunca lanza: un paquete ilegible sale con la forma vacia, que es una
+    firma que nadie puede comparar y por tanto no dispara nada.
+    """
+    import hashlib
+
+    def _h(valor) -> str:
+        return hashlib.sha1(str(valor).encode("utf-8", "replace")
+                            ).hexdigest()[:16]
+
+    p = paquete if isinstance(paquete, dict) else {}
+    enm = p.get("enmiendas") if isinstance(p.get("enmiendas"), dict) else {}
+    numeros: list = []
+    for n in (enm.get("numeros") or []):
+        try:
+            numeros.append(int(n))
+        except (TypeError, ValueError):
+            continue
+    tie = p.get("tiempos") if isinstance(p.get("tiempos"), dict) else {}
+    try:
+        cuerpo = normalizar(texto)
+    except Exception:                              # pragma: no cover
+        cuerpo = str(texto or "")
+    return {
+        "enmiendas": _h("%s|%s|%s" % (
+            sorted(numeros), bool(enm.get("sf30")), bool(enm.get("fecha")))),
+        "cierre": _h(" ".join(str(tie.get("cierre") or "").split())),
+        "texto": _h(cuerpo[:6000]),
+    }
+

@@ -1200,6 +1200,60 @@ def _historial_favorable(precios) -> bool | None:
     return str(precios.get("tendencia") or "").upper() != "BAJA"
 
 
+def _texto_de(opp: dict, descripcion: str, corpus: str) -> str:
+    """
+    El texto COMPLETO del que se lee el pliego. Nunca lanza.
+
+    Existe porque tres sitios necesitan exactamente el mismo texto y no
+    pueden permitirse discrepar: `_paquete_de` (que arma el paquete),
+    `_diagnostico` (que juzga) y `_analizar` (que firma). Cada uno con su
+    propia expresion de "uno a uno", el mismo pliego saldria leido dos
+    veces distinto en un barrido con la cache del pliego a medias, y la
+    firma de la Fase 23 estaria comparando textos que no son el mismo.
+    """
+    a = opp if isinstance(opp, dict) else {}
+    return "\n\n".join(
+        p for p in (
+            str(descripcion or "").strip(),
+            str(corpus or "").strip(),
+            _pliego_largo(a, descripcion),
+        ) if p
+    )
+
+
+def _firma_de(opp: dict, descripcion: str, corpus: str,
+              paquete: dict | None = None) -> dict | None:
+    """
+    La firma de cambios de ESTE pliego, o None. Nunca lanza.
+
+    `None` y no {}: sin firma no se compara nada, que es la forma de
+    decir "no se pudo leer" sin que eso parezca un cambio.
+    """
+    try:
+        import pliego
+        return pliego.firma_cambios(_texto_de(opp, descripcion, corpus),
+                                    paquete)
+    except Exception as e:                        # pragma: no cover
+        log.info("firma de cambios: no se pudo calcular (%s)", e)
+        return None
+
+
+def _dias_al_cierre(opp: dict) -> int | None:
+    """
+    Dias hasta el cierre, o None si el aviso no trae fecha utilizable.
+
+    Se devuelve None (y no 999) cuando no hay fecha: la ausencia de una
+    fecha no es "queda mucho tiempo", es "no se sabe", y meterla en una
+    cuenta de "enmienda tardia" daria un si por un no.
+    """
+    try:
+        import sam_api
+        d = int(sam_api.dias_restantes(opp if isinstance(opp, dict) else {}))
+    except Exception:                             # pragma: no cover
+        return None
+    return None if d >= 999 else d
+
+
 def _paquete_de(opp: dict, descripcion: str, corpus: str) -> dict:
     """
     El paquete de LECTURA del pliego (Fase 22). Nunca lanza.
@@ -1216,14 +1270,7 @@ def _paquete_de(opp: dict, descripcion: str, corpus: str) -> dict:
     """
     try:
         import pliego
-        texto = "\n\n".join(
-            p for p in (
-                str(descripcion or "").strip(),
-                str(corpus or "").strip(),
-                _pliego_largo(opp, descripcion),
-            ) if p
-        )
-        return pliego.paquete_pliego(texto)
+        return pliego.paquete_pliego(_texto_de(opp, descripcion, corpus))
     except Exception as e:
         log.info("paquete de pliego: no se pudo leer (%s); sale vacio", e)
     try:
@@ -1270,13 +1317,20 @@ def _analisis_previo(opp: dict) -> dict:
         return {}
 
 
-def _enmienda_posterior(opp: dict, enm: dict) -> tuple[bool, str]:
+def _enmienda_posterior(opp: dict, enm: dict,
+                        firma: dict | None = None) -> tuple[bool, str]:
     """
     Hay enmienda POSTERIOR a la ingesta inicial? (AMENDMENT_HOLD)
 
-    Tres pruebas, de la mas fuerte a la mas debil, y las tres en este
+    Cuatro pruebas, de la mas fuerte a la mas debil, y las cuatro en este
     orden a proposito:
 
+    0. (Fase 23) Teniamos analisis previo y la FIRMA del pliego cambio en
+       enmiendas, cierre o texto: eso es un cambio REAL, medido sobre el
+       documento y no sobre un numero. Es la prueba mas fuerte porque no
+       depende de que el parser haya encontrado una "Amendment 0002": un
+       cierre que se mueve sin que aparezca enmienda nueva cuenta, y un
+       aviso que se reabrio con el mismo numero de enmienda tambien.
     1. Teniamos un analisis previo y el conjunto de enmiendas CRECIO:
        eso es, literalmente, una enmienda posterior a nuestra ingesta.
     2. Teniamos analisis previo y el conjunto NO cambio: no hay diff
@@ -1287,6 +1341,10 @@ def _enmienda_posterior(opp: dict, enm: dict) -> tuple[bool, str]:
        "Amendment 0001", que es casi siempre la primera modificacion que
        trae el propio posting, de una enmienda de verdad. El SF 30 y un
        cierre cambiado cuentan siempre.
+
+    `firma` es opcional: sin ella la prueba 0 no existe y se cae
+    directamente a las de siempre, que es el comportamiento anterior
+    byte a byte.
 
     Devuelve (bandera, texto literal corto) y nunca lanza.
     """
@@ -1309,6 +1367,28 @@ def _enmienda_posterior(opp: dict, enm: dict) -> tuple[bool, str]:
 
     previo = _analisis_previo(opp)
     if previo:
+        # --- Fase 23: la FIRMA, antes que el numero ---
+        # Comparar el documento contra el documento que guardamos. Es la
+        # unica prueba que no depende de haber encontrado un "Amendment":
+        # un cierre que se mueve, o un texto que cambia de alcance, se
+        # ven aqui aunque no exista enmienda nueva. Solo se compara si
+        # las DOS firmas estan: sin la previa no hay diff que calcular,
+        # y sin la actual no se pudo leer el pliego.
+        try:
+            import store as _store
+            previa_firma = previo.get("firma_cambios")
+            previa_firma = previa_firma if isinstance(previa_firma, dict) \
+                else {}
+            dif = _store.campos_de_firma(firma, previa_firma)
+        except Exception:                         # pragma: no cover
+            dif = []
+        if dif:
+            _que = ", ".join(
+                {"enmiendas": "conjunto de enmiendas",
+                 "cierre": "fecha de cierre",
+                 "texto": "texto clave"}.get(c, c) for c in dif)
+            return True, (f"cambio real desde la ultima ingesta: {_que}"
+                          " (diff de firma, no solo de numero)")
         enm_previa = previo.get("enmiendas")
         enm_previa = enm_previa if isinstance(enm_previa, dict) else {}
         nums_previos = set()
@@ -1338,7 +1418,43 @@ def _enmienda_posterior(opp: dict, enm: dict) -> tuple[bool, str]:
                   + " (sin registro previo: verificar el pliego vigente)")
 
 
-def _reserva_friccion(pkg: dict, valor=None) -> tuple[float, list[str]]:
+def _senal_carga(texto: str) -> str:
+    """
+    La senal de carga pesada o voluminosa que aparece en el texto, o "".
+
+    Devuelve la FRASE encontrada y no un booleano, porque el motivo de la
+    reserva tiene que poder leerse en la ficha: "carga pesada
+    'oversized'" explica de donde sale el descuento, "carga pesada" no.
+
+    Se busca con limites de palabra, no por subcadena: un token "ltl" no
+    tiene por que dispararse dentro de ninguna otra palabra, y una frase
+    de dos palabras solo casaria si aparece entera.
+
+    Nunca lanza: un patron mal formado cae al `in` de respaldo y un texto
+    vacio devuelve "".
+    """
+    cuerpo = str(texto or "").lower()
+    if not cuerpo.strip():
+        return ""
+    try:
+        senales = getattr(config, "FRICCION_CARGA_SENALES", ()) or ()
+    except Exception:                             # pragma: no cover
+        senales = ()
+    for frase in senales:
+        patron = str(frase).strip().lower()
+        if not patron:
+            continue
+        try:
+            if re.search(r"(?<!\w)%s(?!\w)" % re.escape(patron), cuerpo):
+                return patron
+        except re.error:                          # pragma: no cover
+            if patron in cuerpo:
+                return patron
+    return ""
+
+
+def _reserva_friccion(pkg: dict, valor=None, texto: str = "",
+                      dias_cierre: int | None = None) -> tuple[float, list[str]]:
     """
     La reserva de friccion sobre el margen ESTIMADO (Fase 22).
 
@@ -1356,6 +1472,26 @@ def _reserva_friccion(pkg: dict, valor=None) -> tuple[float, list[str]]:
     hard_reject, prioridad y el diamante); lo que sale aqui es
     `ganancia_neta_ajustada_usd` y `margen_neto_ajustado_pct`, que son
     los numeros que se ensenan y se juzgan a partir de ahora.
+
+    Dos parametros nuevos, los dos opcionales y los dos con el mismo
+    criterio: sin ellos la funcion cobra EXACTAMENTE lo de antes, que es
+    lo que permite que la suite de la Fase 22 siga midiendo lo mismo.
+
+        texto   el cuerpo del pliego, para ver la CARGA. El paquete no
+                la trae: `logistica.fob` dice quien paga el flete, no
+                cuanto pesa. Fob Destination sobre cajas de repuestos no
+                cuesta lo mismo que sobre una paleta de 2 m3, y aplicar
+                el mismo porcentaje a los dos es redondear hacia arriba
+                en el mejor caso y mentir en el peor.
+        dias_cierre   dias hasta el cierre. Solo se usa para la
+                enmienda TARDIA, que es cuando rehacer la cotizacion
+                cuesta mas: con el cierre a la vista, mover la fecha
+                obliga a reofertar con poco margen de maniobra. None
+                (sin fecha utilizable) no cobra nada: ausencia de dato
+                no es dato. Se llama `dias_cierre` y no `dias` porque
+                mas abajo ya hay un `dias` local, que es el de entrega;
+                nombrarlo igual seria pisar el plazo logistico por
+                detras de su espalda.
 
     Nunca lanza.
     """
@@ -1386,6 +1522,18 @@ def _reserva_friccion(pkg: dict, valor=None) -> tuple[float, list[str]]:
         if v:
             pct += v
             motivos.append(f"FOB Destination (+{v:g}%)")
+        # --- Fase 23: el Destination cuesta mas con carga pesada ---
+        # El mismo "FOB Destination" no mueve lo mismo si lo que hay que
+        # mover es una caja de repuestos o una paleta de 2 m3. Se cobra
+        # el extra solo encima de Destination: en Origin el flete ya lo
+        # paga el vendedor y el intermediario no asume ese riesgo.
+        v_carga = _pct("FRICCION_FOB_CARGA_PESADA_PCT")
+        if v_carga:
+            carga = _senal_carga(texto)
+            if carga:
+                pct += v_carga
+                motivos.append(f"carga pesada/voluminosa '{carga[:26]}' "
+                               f"(+{v_carga:g}%)")
 
     ent = d.get("entidades") if isinstance(d.get("entidades"), dict) else {}
     normas = [str(x).upper() for x in (ent.get("normas") or [])]
@@ -1414,6 +1562,28 @@ def _reserva_friccion(pkg: dict, valor=None) -> tuple[float, list[str]]:
         if v:
             pct += v
             motivos.append("enmienda pendiente (+%g%%)" % v)
+        # --- Fase 23: enmienda TARDIA, con el cierre ya a la vista ---
+        # Una modificacion cuando falta una semana para cerrar obliga a
+        # rehacer la cotizacion y a reofertar con muy poco margen de
+        # maniobra: es cuando la enmienda cuesta de verdad. Sin fecha
+        # utilizable no se cobra nada, porque "no se sabe cuando cierra"
+        # no es "cierra pronto".
+        if dias_cierre is not None:
+            try:
+                umbral_t = int(getattr(config,
+                                       "FRICCION_ENMIENDA_TARDIA_DIAS",
+                                       7) or 0)
+            except (TypeError, ValueError):       # pragma: no cover
+                umbral_t = 7
+            v_t = _pct("FRICCION_ENMIENDA_TARDIA_PCT")
+            try:
+                cierre_en = int(dias_cierre)
+            except (TypeError, ValueError):       # pragma: no cover
+                cierre_en = -1
+            if v_t and umbral_t > 0 and 0 <= cierre_en <= umbral_t:
+                pct += v_t
+                motivos.append(f"enmienda con cierre a {cierre_en} dias "
+                               f"(+{v_t:g}%)")
 
     tope = _pct("FRICCION_TOPE_PCT")
     if tope > 0 and pct > tope:
@@ -1504,14 +1674,12 @@ def _diagnostico(opp: dict, descripcion: str, corpus: str, *,
     """
     try:
         import friction_engine
-        texto = "\n\n".join(
-            p for p in (
-                str(descripcion or "").strip(),
-                str(corpus or "").strip(),
-                _pliego_largo(opp, descripcion),
-            ) if p
-        )
         a = opp if isinstance(opp, dict) else {}
+        # Mismo texto que arman `_paquete_de` y `_analizar`, sacado de la
+        # MISMA funcion (Fase 23): con tres expresiones distintas el
+        # mismo pliego saldria leido dos veces distintas y la firma estaria
+        # comparando textos que no son el mismo texto.
+        texto = _texto_de(a, descripcion, corpus)
         # --- Fase 22: lo que el parser determinista ya sabia ---
         # El paquete viene de fuera si quien llama lo calculo (es el
         # caso real: `_analizar` lo calcula una vez y lo comparte); si
@@ -1523,7 +1691,12 @@ def _diagnostico(opp: dict, descripcion: str, corpus: str, *,
             else {}
         enm = pkg.get("enmiendas") if isinstance(pkg.get("enmiendas"), dict) \
             else {}
-        enm_hay, enm_texto = _enmienda_posterior(a, enm)
+        # --- Fase 23: la firma con la que se compara este pliego ---
+        # Se calcula aqui con el MISMO texto y el MISMO paquete que van a
+        # salir en el analisis, para que el diff que se juzga abajo sea el
+        # diff de exactamente el documento que se esta guardando.
+        firma = _firma_de(a, descripcion, corpus, pkg)
+        enm_hay, enm_texto = _enmienda_posterior(a, enm, firma)
         contexto = friction_engine.Contexto(
             titulo=str(a.get("title") or ""),
             agencia=str(a.get("fullParentPathName") or ""),
@@ -2044,6 +2217,15 @@ def analizar(
     # barrido con la API a medias.
     paquete = _paquete_de(opp, descripcion, corpus)
 
+    # --- Fase 23: el mismo texto, leido una sola vez ---
+    # Se reutiliza abajo para la FIRMA de cambios y para la reserva de
+    # friccion. `_pliego_largo` se cachea por noticeId + fecha, asi que
+    # la segunda llamada es un acierto de cache y no una bajada: lo que
+    # no se puede permitir es que la firma y el paquete hayan leido dos
+    # textos distintos en el mismo barrido.
+    texto_completo = _texto_de(opp, descripcion, corpus)
+    firma_cambios = _firma_de(opp, descripcion, corpus, paquete)
+
     # --- Fase 22: reserva de friccion sobre el margen estimado ---
     #
     # El factoring es el unico coste fijo; el resto (FOB Destination,
@@ -2055,7 +2237,9 @@ def analizar(
     # `margen_neto_ajustado_pct`, que son los que se ensenan.
     reserva_pct, reserva_motivos = (0.0, [])
     try:
-        reserva_pct, reserva_motivos = _reserva_friccion(paquete, valor)
+        reserva_pct, reserva_motivos = _reserva_friccion(
+            paquete, valor, texto=texto_completo,
+            dias_cierre=_dias_al_cierre(opp))
     except Exception as e:                     # pragma: no cover
         log.info("reserva de friccion: no se pudo calcular (%s)", e)
     reserva_usd = None
@@ -2211,6 +2395,15 @@ def analizar(
         # La lectura determinista del pliego, para que Telegram y el
         # registro no la recomputen ni discrepen sobre el mismo documento.
         "pliego": paquete,
+        # --- Fase 23: la FIRMA de ese mismo pliego ---
+        # Tres hashes (enmiendas, cierre, texto) con los que se decide,
+        # en el siguiente barrido, si un aviso descartado sigue siendo el
+        # mismo aviso. Es el dato con el que `corte_por_friccion` deja de
+        # confiar solo en el numero de enmienda, y con el que
+        # `_enmienda_posterior` ve un cambio real aunque no haya
+        # "Amendment" nuevo. None (y no {}) cuando no se pudo leer: sin
+        # firma no se compara nada, que no es lo mismo que un cambio.
+        "firma_cambios": firma_cambios,
         # --- Fase 15: flete, presupuesto publicado y puntaje comercial ---
         # Los tres viajan en el analisis por la misma razon que los
         # escenarios y el diagnostico: son datos con los que se DECIDE

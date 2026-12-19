@@ -1168,6 +1168,58 @@ def compuertas(texto: str, contexto: Contexto | None = None) -> dict:
             "senales": tuple(senales)}
 
 
+def _senal_re_solicitud(cuerpo: str, contexto) -> str:
+    """
+    "Reabrieron o extendieron esto" en una frase, o "" si no lo dice.
+
+    Fase 23. Es la senal que mas se parece a "el gobierno volvio a
+    publicar porque nadie le oferto": el pliego sigue vivo, el producto
+    no cambio y la competencia ya fallo una vez. Ese aviso es mejor que
+    su equivalente de primera convocatoria, y hasta aqui nadie lo
+    distinguia.
+
+    Se miran DOS sitios y en este orden:
+
+      1. el cuerpo del aviso, contra las formulas de
+         `SWEET_SPOT_RE_SOLICITUD_SENALES`;
+      2. el texto de la enmienda, que es donde aparece "closing date
+         extended" cuando el pliego se movio sin cambiar de numero.
+
+    Devuelve la frase encontrada y no un booleano, para que el motivo que
+    se ensena en `sweet_spot` pueda decir de donde salio. Nunca lanza.
+    """
+    ctx = contexto if contexto is not None else Contexto()
+    bajo = str(cuerpo or "").lower()
+    try:
+        formulas = getattr(config, "SWEET_SPOT_RE_SOLICITUD_SENALES",
+                           ()) or ()
+    except Exception:                             # pragma: no cover
+        formulas = ()
+    for frase in formulas:
+        patron = str(frase).strip().lower()
+        if not patron:
+            continue
+        try:
+            if re.search(r"(?<!\w)%s(?!\w)" % re.escape(patron), bajo):
+                return patron
+        except re.error:                          # pragma: no cover
+            if patron in bajo:
+                return patron
+    # La enmienda solo cuenta si dice que el cierre se MOVIO HACIA
+    # ATRAS: "extended" si, "Amendment 0002" no. Un aviso que cambia de
+    # fecha sin mas no es una extension, es un aviso que cambio, y eso
+    # ya lo cubre AMENDMENT_HOLD por otro lado.
+    try:
+        enm_texto = str(getattr(ctx, "enmienda_texto", "") or "")
+    except Exception:                             # pragma: no cover
+        enm_texto = ""
+    if enm_texto and re.search(
+            r"re-?solicit|extend|extension|reopen|re-open|new closing|"
+            r"deadline moved|closing date moved", enm_texto, re.I):
+        return "enmienda que extiende el cierre"
+    return ""
+
+
 def sweet_spot(texto: str, contexto: Contexto | None = None) -> dict:
     """
     El sweet spot de joyas, en su PROPIO eje de 0 a 100 (Fase 22).
@@ -1178,6 +1230,14 @@ def sweet_spot(texto: str, contexto: Contexto | None = None) -> dict:
         entrega directa, sin obra         15
         set-aside acotado                 10
         Nonmanufacturer Rule viable        5
+        re-solicitud / extension de cierre 10   (Fase 23)
+
+    Los siete suman 110 y el eje sigue cortando en 100. Eso es a
+    proposito y no un descuido: las seis primeras se repartieron para que
+    el arquetipo limpio llegara a 100, y bajar una de ellas para hacer
+    sitio a la nueva cambiaria un puntaje que la suite de la Fase 22 ya
+    fijo. Con el corte, la senal nueva solo se nota en los avisos que
+    aun no estaban en el tope, que es justo donde aporta.
 
     NO entra en `score` por defecto, y eso es una decision y no una
     omision: `score` esta fijado por la suite en valores concretos (90,
@@ -1224,6 +1284,22 @@ def sweet_spot(texto: str, contexto: Contexto | None = None) -> dict:
     if re.search(r"\bnon[-\s]?manufacturer\s+rule\b", cuerpo, re.I):
         puntos += 5
         motivos.append("Nonmanufacturer Rule")
+
+    # --- Fase 23: re-solicitud o extension de cierre ---
+    # Se evalua la ULTIMA porque es la que menos pesa y la que mas
+    # facil se come un falso positivo: una palabra "extend" suelta en
+    # el cuerpo no deberia valer nada, por eso el cuerpo se contra con
+    # FORMULAS y solo la enmienda se mira por su texto.
+    try:
+        bonus_rs = int(getattr(config, "SWEET_SPOT_RE_SOLICITUD", 10) or 0)
+    except (TypeError, ValueError):               # pragma: no cover
+        bonus_rs = 10
+    if bonus_rs > 0:
+        senal_rs = _senal_re_solicitud(cuerpo, ctx)
+        if senal_rs:
+            puntos += bonus_rs
+            motivos.append(f"re-solicitud / extension de cierre "
+                           f"(+{bonus_rs}): {senal_rs}")
 
     return {"puntos": max(0, min(100, puntos)), "motivos": motivos,
             "senales": senales}

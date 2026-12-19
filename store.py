@@ -573,9 +573,172 @@ def limpiar_descartes(dias: int | None = None) -> int:
                 "DELETE FROM descartes_friccion WHERE fecha < ?",
                 (_hace(max(1, limite)),),
             )
+            # Fase 23: la tabla de firmas va a la misma edad que la de los
+            # descartes a la que sirve. Se borra aparte y no se suma al
+            # retorno: el numero que devuelve esta funcion es "cuantos
+            # descartes se limpiaron" y meter filas de firmas ahi lo
+            # convertiria en otra pregunta.
+            try:
+                c.execute(_FIRMA_DDL)
+                c.execute("DELETE FROM descartes_firma WHERE fecha < ?",
+                          (_hace(max(1, limite)),))
+            except sqlite3.Error:              # pragma: no cover
+                pass
             return int(cur.rowcount or 0)
     except sqlite3.Error:                      # pragma: no cover
         return 0
+
+
+# ---------------------------------------------------------------------------
+# Fase 23: WHITELIST de `descarte_motivo`.
+#
+# Hallazgo abierto en la Fase 10: `_contar_descarte` saca la clave con
+# `m.split(":")[0]`, asi que cualquier cadena que llegue con dos puntos se
+# cuela en `DESCARTE_POR_MOTIVO`, y de ahi al resumen, al meta-analisis y
+# a la ficha de Telegram. Una clave mal escrita ahi no truena: se pierde,
+# y lo que no se ve no se recalibra.
+#
+# La lista es CERRADA y no sale por variable de entorno a proposito: una
+# whitelist que se puede ampliar desde el entorno no es una whitelist, es
+# una sugerencia. Quien anada un motivo nuevo tiene que anadirlo aqui, y
+# ese es justo el coste que se quiere pagar.
+#
+# Se aplica en `scanner.escanear`, en la FRONTERA DE SALIDA, sobre
+# `resumen["descarte_motivo"]`: es el diccionario que leen el
+# meta-analisis, la autocalibracion y la ficha de Telegram, y es ahi
+# donde una clave inventada hace dano. El contador interno
+# `DESCARTE_POR_MOTIVO` se queda como estaba, que es el que depura la
+# lista y el que la suite de la Fase 4 mide.
+#
+# Solo estas dos claves son producibles hoy: `-100 veto` es el prefijo de
+# `f"-100 veto: {etiqueta}: {motivo}"` (exclusion_ingesta y
+# rechazo_estructura), y `high_complexity_defense` es
+# `filters.TAG_ALTA_COMPLEJIDAD`, el unico otro motivo que trae el
+# separador `": "` Y una de las palabras que el contador mira.
+# ---------------------------------------------------------------------------
+MOTIVOS_DESCARTE_PERMITIDOS: tuple = (
+    "-100 veto",
+    "high_complexity_defense",
+)
+
+
+def validar_descarte_motivo(datos) -> tuple[dict, dict]:
+    """
+    (lo valido, lo rechazado) de un dict `descarte_motivo`. Nunca lanza.
+
+    `lo valido` respeta el orden de insercion de `datos`; `lo rechazado`
+    trae las claves fuera de la whitelist con su cuenta, para que lo que
+    se tire se pueda VER en el log en vez de desaparecer en silencio. Un
+    filtro que descarta datos sin decirlo es otro tipo de bug, y este es
+    el sitio donde se pago caro la primera vez.
+    """
+    validos: dict = {}
+    rechazados: dict = {}
+    if not isinstance(datos, dict):
+        return validos, rechazados
+    for clave, n in datos.items():
+        k = str(clave or "").strip() or "(vacia)"
+        if k in MOTIVOS_DESCARTE_PERMITIDOS:
+            try:
+                cuenta = max(0, int(n))
+            except (TypeError, ValueError):     # pragma: no cover
+                cuenta = 0
+            validos[k] = validos.get(k, 0) + cuenta
+        else:
+            rechazados[k] = rechazados.get(k, 0) + 1
+    return validos, rechazados
+
+
+# ---------------------------------------------------------------------------
+# Fase 23: FIRMA de cambios de un descartado.
+#
+# La huella de `descartes_friccion` cubre motivo + titulo + producto, y
+# con eso basta para no re-alertar basura identica. Lo que NO cubre es el
+# pliego: un aviso descartado puede seguir cayendo por lo mismo mientras
+# su cierre se mueve o le entra una enmienda, y ahi el "ya lo vimos" es
+# falso -- el aviso dejo de ser el mismo aviso.
+#
+# Tabla NUEVA otra vez, y por la misma razon de siempre:
+# `CREATE TABLE IF NOT EXISTS` no toca el esquema que ya existe, y una
+# tabla que no existia no puede romper a nadie.
+# ---------------------------------------------------------------------------
+_FIRMA_DDL = (
+    "CREATE TABLE IF NOT EXISTS descartes_firma ("
+    "  notice_id TEXT PRIMARY KEY,"
+    "  enmiendas TEXT,"
+    "  cierre    TEXT,"
+    "  texto     TEXT,"
+    "  fecha     TEXT)"
+)
+
+
+def guardar_firma_descarte(notice_id: str, firma) -> None:
+    """Guarda la firma de cambios de ESTE descarte. Nunca lanza."""
+    nid = str(notice_id or "").strip()
+    if not nid or not isinstance(firma, dict) or not firma:
+        return
+    init_db()
+    try:
+        with _lock, _conexion() as c:
+            c.execute(_FIRMA_DDL)
+            c.execute(
+                "INSERT OR REPLACE INTO descartes_firma"
+                " (notice_id, enmiendas, cierre, texto, fecha)"
+                " VALUES (?,?,?,?,?)",
+                (nid,
+                 str(firma.get("enmiendas") or "")[:64],
+                 str(firma.get("cierre") or "")[:64],
+                 str(firma.get("texto") or "")[:64],
+                 _ahora()),
+            )
+    except sqlite3.Error as e:
+        print(f"[store] No se pudo guardar la firma de {nid}: {e}")
+
+
+def firma_descarte(notice_id: str) -> dict:
+    """
+    La firma guardada de ESTE descarte, o {}. Nunca lanza.
+
+    Se crea la tabla de la misma forma perezosa que el resto del modulo:
+    sobre un esquema ya existente no toca nada, solo anade si falta.
+    """
+    nid = str(notice_id or "").strip()
+    if not nid:
+        return {}
+    init_db()
+    try:
+        with _lock, _conexion() as c:
+            c.execute(_FIRMA_DDL)
+            fila = c.execute(
+                "SELECT enmiendas, cierre, texto FROM descartes_firma"
+                " WHERE notice_id = ?", (nid,),
+            ).fetchone()
+    except sqlite3.Error:                      # pragma: no cover
+        return {}
+    if not fila:
+        return {}
+    return {"enmiendas": str(fila[0] or ""),
+            "cierre": str(fila[1] or ""),
+            "texto": str(fila[2] or "")}
+
+
+def campos_de_firma(nueva, previa) -> list:
+    """
+    Los campos que CAMBIARON entre dos firmas, en este orden. Nunca lanza.
+
+    Solo se compara lo que las dos tienen: un campo vacio en cualquiera de
+    las dos no es un cambio, es una ausencia de dato, y contar ausencia
+    como novedad seria re-alertar por no haber leido el pliego.
+    """
+    if not isinstance(nueva, dict) or not isinstance(previa, dict):
+        return []
+    salen: list = []
+    for campo in ("enmiendas", "cierre", "texto"):
+        a = str(nueva.get(campo) or "")
+        b = str(previa.get(campo) or "")
+        if a and b and a != b:
+            salen.append(campo)
+    return salen
 
 
 def analisis_recientes(limite: int = 10) -> list[dict]:

@@ -48,6 +48,32 @@ DESCARTE_POR_MOTIVO: dict[str, int] = {}
 DESCARTE_LOG: list[dict] = []
 MAX_DESCARTE_LOG = 120
 
+# Fase 23: motivos que la WHITELIST RECHAZO al salir al resumen.
+#
+# Se llevan aparte y no dentro de DESCARTE_POR_MOTIVO a proposito: la
+# lista se aplica en la FRONTERA DE SALIDA (`resumen["descarte_motivo"]`)
+# y no al contar, por dos razones. Primero, porque el contador interno
+# tiene contrato propio desde la Fase 4: `_contar_descarte` tiene que
+# seguir apuntando lo que le llegue, que es como se depura una lista. Y
+# segundo, porque lo que hay que proteger es lo que SALE, que es lo que
+# luego leen el meta-analisis, la autocalibracion y la ficha de Telegram.
+#
+# Solo sirven para ver en el log que algo llego con un nombre que nadie
+# reconoce, que es la unica forma de enterarse de que hay que anadirlo a
+# `store.MOTIVOS_DESCARTE_PERMITIDOS`.
+DESCARTE_MOTIVO_RECHAZADO: dict[str, int] = {}
+
+# Fase 23: estado del PRE-FILTRO barato.
+#
+# Dos diccionarios y no uno, y la razon es que en modo sombra la
+# diferencia entre "lo que se corto" y "lo que se habria cortado" es
+# exactamente la pregunta que hay que responder: si `sombra` cuenta algo
+# que `cortes` no, el pre-filtro se esta comiendo un aviso que el
+# pipeline normal dejaria pasar. El flag de modo sombra vive en
+# `config.PREFILTRO_SOMBRA`; estos dos son la cuenta, no el interruptor.
+PREFILTRO_CORTES: dict[str, int] = {}
+PREFILTRO_SOMBRA_CORTES: dict[str, int] = {}
+
 # Desglose del embudo: de donde a donde baja el numero de avisos.
 #
 # Existe porque el reporte salia como caja negra. En produccion se vio:
@@ -109,6 +135,9 @@ def limpiar_descarte() -> None:
     """Empieza un barrido nuevo con la cuenta a cero."""
     DESCARTE_POR_MOTIVO.clear()
     DESCARTE_LOG.clear()
+    DESCARTE_MOTIVO_RECHAZADO.clear()
+    PREFILTRO_CORTES.clear()
+    PREFILTRO_SOMBRA_CORTES.clear()
     _DESCARTE_VISTOS.clear()
     EMBUDO.clear()
 
@@ -563,6 +592,157 @@ def filtrar_notificables(viables: list) -> list:
 
 
 # ---------------------------------------------------------------------------
+# Fase 23: PRE-FILTRO barato, antes del pliego pesado.
+#
+# Tres cortes que se resuelven con lo que ya esta en memoria, y el orden
+# en que se aplican es el orden en que cuestan:
+#
+#   1) vencida              gratis (ya se comprobaba en la API);
+#   2) set-aside / obra     gratis SI es solo con el titulo, y es donde
+#                           de verdad se ahorran las descargas;
+#   3) CLIN fuera de rango  cuesta el texto que ya se tiene.
+#
+# El punto 2 es el delicado, y por eso `_prefiltro_metadata` trabaja
+# sobre una copia del aviso SIN `description_original`. La razon es
+# aritmetica y no estetica: `filters.exclusion_ingesta(opp, desc)` mira
+# `desc` o `description_original`, y ninguno de los dos esta garantizado
+# de ser un subconjunto de lo que luego se descarga. Con el titulo, la
+# capa que corre aqui es un SUBCONJUNTO estricto de la que corre mas
+# abajo dentro del bucle, asi que:
+#
+#   - lo que el pre-filtro corta, el bucle lo habria cortado igual;
+#   - lo que el pre-filtro deja, sigue llegando a `exclusion_ingesta`.
+#
+# Es decir: ahorra descargas sin cambiar NINGUN resultado. Esa es la
+# garantia, y es por construccion. `PREFILTRO_SOMBRA` existe por si aun
+# asi se quiere ver en produccion, barrido tras barrido, que la cuenta
+# de "lo que se habria cortado" no crece por un motivo que nadie ve.
+# ---------------------------------------------------------------------------
+_PREDETALLE = {
+    "vencida": "fecha de cierre ya pasada",
+    "set_aside": "set-aside reservado a una certificacion que L.A.M.B. no posee",
+    "obras": "obra civil / servicio presencial solo por el titulo",
+}
+
+
+def _prefiltro_metadata(opp: dict) -> str:
+    """
+    El motivo por el que ESTE aviso se cae solo con metadata, o "".
+
+    Determinista, sin red, sin descargas y SIN Efectos secundarios: no
+    cuenta nada ni marca nada, para que los dos sitios que la llaman (el
+    filtro de descargas y el bucle de analisis) puedan decidir que hacer
+    con el resultado. Nunca lanza.
+    """
+    if not isinstance(opp, dict):
+        return ""
+    try:
+        if not getattr(config, "PREFILTRO_ACTIVO", True):
+            return ""
+        if getattr(config, "PREFILTRO_VENCIDAS", True):
+            if sam_api.dias_restantes(opp) < 0:
+                return "vencida"
+        if not (getattr(config, "PREFILTRO_SET_ASIDE", True)
+                or getattr(config, "PREFILTRO_SENAS_OBRA", True)):
+            return ""
+        # Copia SIN `description_original`: ver comentario arriba.
+        meta = dict(opp)
+        meta.pop("description_original", None)
+        etiqueta, _ = filters.exclusion_ingesta(meta, "")
+        if etiqueta == config.EXCLUDED_SET_ASIDE_TAG and \
+                getattr(config, "PREFILTRO_SET_ASIDE", True):
+            return "set_aside"
+        if etiqueta == config.EXCLUDED_SERVICE_TAG and \
+                getattr(config, "PREFILTRO_SENAS_OBRA", True):
+            return "obras"
+    except Exception:                             # pragma: no cover
+        return ""
+    return ""
+
+
+def prefiltro_barato(opp: dict, desc: str = "") -> tuple[str, str]:
+    """
+    (motivo, detalle) del corte barato de ESTE aviso, o ("", "").
+
+    Es la forma COMPLETA, metadata mas rango de CLIN. El rango de CLIN
+    solo se aplica cuando ya hay texto: "0 CLIN encontrados" sobre una
+    cadena vacia no es un pliego con cero lineas, es un PDF que no se
+    pudo leer, y cortar ahi seria tirar avisos buenos por no haber
+    podido leerlos. Con ambos limites en 0, que es el defecto, no se
+    aplica ninguno.
+
+    Nunca lanza.
+    """
+    if not isinstance(opp, dict):
+        return "", ""
+    try:
+        if not getattr(config, "PREFILTRO_ACTIVO", True):
+            return "", ""
+    except Exception:                             # pragma: no cover
+        return "", ""
+
+    motivo = _prefiltro_metadata(opp)
+    if motivo:
+        return motivo, _PREDETALLE.get(motivo, motivo)
+
+    try:
+        minimo = int(getattr(config, "PREFILTRO_CLINS_MIN", 0) or 0)
+        maximo = int(getattr(config, "PREFILTRO_CLINS_MAX", 0) or 0)
+    except (TypeError, ValueError):               # pragma: no cover
+        minimo = maximo = 0
+    if (minimo or maximo) and str(desc or "").strip():
+        try:
+            import friction_engine as _fe
+            n = int(_fe.contar_clins(desc))
+        except Exception:                         # pragma: no cover
+            return "", ""
+        if maximo > 0 and n > maximo:
+            return "clins_max", f"{n} CLIN, tope {maximo}"
+        if minimo > 0 and n < minimo:
+            return "clins_min", f"{n} CLIN, piso {minimo}"
+    return "", ""
+
+
+def _apuntar_prefiltro(motivo: str, sombra: bool) -> None:
+    """Suma el corte del pre-filtro a la cuenta que corresponda."""
+    if not motivo:
+        return
+    destino = PREFILTRO_SOMBRA_CORTES if sombra else PREFILTRO_CORTES
+    destino[motivo] = destino.get(motivo, 0) + 1
+
+
+def _prefiltro_en_sombra() -> bool:
+    """El pre-filtro esta solo observando? Nunca lanza."""
+    try:
+        return bool(getattr(config, "PREFILTRO_SOMBRA", False))
+    except Exception:                             # pragma: no cover
+        return False
+
+
+def resumen_prefiltro() -> dict:
+    """
+    El bloque `resumen["prefiltro"]`, con la MISMA forma siempre.
+
+    Se publica aunque el pre-filtro este apagado, y con `activo`/`sombra`
+    dentro: un resumen que desaparece cuando la funcion esta off no
+    permite distinguir "no corto nada" de "no estaba encendido".
+    """
+    try:
+        activo = bool(getattr(config, "PREFILTRO_ACTIVO", True))
+        sombra = bool(getattr(config, "PREFILTRO_SOMBRA", False))
+    except Exception:                             # pragma: no cover
+        activo, sombra = True, False
+    return {
+        "activo": activo,
+        "sombra": sombra,
+        "cortados": sum(int(v) for v in PREFILTRO_CORTES.values()),
+        "sombra_cortes": sum(int(v) for v in PREFILTRO_SOMBRA_CORTES.values()),
+        "motivos": dict(PREFILTRO_CORTES),
+        "motivos_sombra": dict(PREFILTRO_SOMBRA_CORTES),
+    }
+
+
+# ---------------------------------------------------------------------------
 # Fase 22: cortes por COMPUERTA, memoria de descartes y enrutamiento.
 #
 # Un aviso que cae por TURNKEY_TRAP, AMENDMENT_HOLD o QTY_CONFLICT ya no
@@ -647,19 +827,47 @@ def es_listo_para_rfq(a) -> bool:
         return False
 
 
+def _firma_del_analisis(a) -> dict:
+    """
+    La firma de cambios del pliego en ESTE analisis, o {}. Nunca lanza.
+
+    Se busca arriba y dentro de `diagnostico` porque las dos formas
+    circulan: la nueva la escribe `_analizar` en la raiz, y una llamada
+    directa a `_diagnostico` solo la trae dentro. Vacio (y no None) cuando
+    no hay: una firma ausente no se compara, que es distinto de un cambio.
+    """
+    d = a if isinstance(a, dict) else {}
+    f = d.get("firma_cambios")
+    if not isinstance(f, dict) or not f:
+        diag = d.get("diagnostico")
+        if isinstance(diag, dict):
+            f = diag.get("firma_cambios")
+    return f if isinstance(f, dict) and f else {}
+
+
 def corte_por_friccion(viables: list, notificables: list) -> list[dict]:
     """
     Los avisos que cayeron por COMPUERTA y no salen (Fase 22).
 
     Devuelve una lista con la MISMA forma siempre, vacia si no hay:
 
-        [{"notice_id", "titulo", "motivos": [...], "huella", "nuevo"}]
+        [{"notice_id", "titulo", "motivos": [...], "huella", "nuevo",
+          "cambios": [...]}]
 
     Solo entra lo que NO sale por otra causa: si ya esta cortado por
     hard_reject, ese motivo ya se conto y contarlo dos veces ensucia el
     resumen. `nuevo` es False cuando la MEMORIA ya vio exactamente el
     mismo descarte (mismo aviso, mismo motivo, mismo texto), que es la
     condicion para no volver a avisar.
+
+    `cambios` es de la Fase 23 y es el matiz que faltaba: los campos de
+    la FIRMA del pliego (enmiendas, cierre, texto) que difieren de los
+    que guardamos la vez anterior. Un descartado con `cambios` ya no es
+    el mismo aviso aunque su motivo siga siendo el mismo, y por eso sale
+    como `nuevo` CON la huella intacta en vez de silenciarse: el "ya lo
+    vimos" era cierto para el aviso de antes, no para este. La huella se
+    deja fuera de la firma a proposito, para que no haya un aviso
+    re-alertado una vez entre la primera y la segunda visita.
 
     Nunca lanza.
     """
@@ -699,21 +907,55 @@ def corte_por_friccion(viables: list, notificables: list) -> list[dict]:
             str((a or {}).get("producto") or ""),
             str((a or {}).get("modelo_especifico") or ""),
         ])
+        # --- Fase 23: la FIRMA decide si el "ya lo vimos" sigue siendo cierto ---
+        # Sin esto el silencio miraria solo titulo, producto y motivo, que
+        # son tres cosas que NO cambian cuando al aviso se le mueve el
+        # cierre o le entra una enmienda. Se compara contra la firma que
+        # guardamos en la visita anterior y, si algo cambio, el corte sale
+        # como `nuevo` aunque el motivo sea literalmente el mismo: la
+        # re-evaluacion deja de depender de que aparezca un numero de
+        # enmienda mayor.
+        #
+        # La firma NO se mete dentro de la huella a proposito. La huella
+        # tiene que ser estable entre visitas, y meter un hash que en la
+        # primera visita no existia cambiaria la huella del barrido 1 a la
+        # del barrido 2 sin que nada hubiera cambiado: un aviso
+        # re-alertado una vez por arte de magia. El diff va aparte, en
+        # `cambios`, que es donde se puede leer y donde no estorba.
+        firma = _firma_del_analisis(a)
+        cambia: list = []
+        if memoria and firma:
+            try:
+                previa_firma = store.firma_descarte(nid)
+            except Exception:                     # pragma: no cover
+                previa_firma = {}
+            cambia = store.campos_de_firma(firma, previa_firma)
         huella = store.huella_descarte(nid, "|".join(motivos), contenido)
         previo = ""
         if memoria:
             try:
                 previo = store.descarte_previo(nid, huella)
                 store.registrar_descarte(nid, "|".join(motivos), huella)
+                if firma:
+                    # Se guarda SIEMPRE, tambien en la primera visita:
+                    # sin registro previo no hay con que comparar en el
+                    # proximo barrido y el diff no podria existir nunca.
+                    store.guardar_firma_descarte(nid, firma)
             except Exception as _e:             # pragma: no cover
                 _log(f"   [memoria] no se pudo registrar {nid[:8]}: {_e}")
                 previo = ""
+        if cambia:
+            _log(f"   [firma] {nid[:8]} cambio desde la ultima ingesta: "
+                 + ", ".join(cambia))
         out.append({
             "notice_id": nid,
             "titulo": str((a or {}).get("title") or "")[:90],
             "motivos": motivos,
             "huella": huella,
-            "nuevo": not previo,
+            # `cambia` manda sobre la huella: un descartado cuyo pliego
+            # cambio es noticia nueva aunque su motivo siga identico.
+            "nuevo": (not previo) or bool(cambia),
+            "cambios": cambia,
         })
     return out
 
@@ -939,6 +1181,12 @@ def escanear(chat_id: str, dias: int | None = None, progreso=None) -> dict:
         "analisis": [],
         "cuota": {},
         "descarte_motivo": {},
+        # Fase 23: que hizo (o se abstuvo de hacer) el pre-filtro barato.
+        # Se rellena en la construccion y no al final, para que tambien lo
+        # lleven los retornos tempranos (SAM caido, sin candidatos): un
+        # barrido corto tambien tiene que poder decir "el pre-filtro estaba
+        # activo y no corto nada".
+        "prefiltro": resumen_prefiltro(),
         "embudo": {},
         "ia_estado": {},
     }
@@ -1024,6 +1272,25 @@ def escanear(chat_id: str, dias: int | None = None, progreso=None) -> dict:
         f"descripciones"
     )
 
+    # ---- Fase 23: PRE-FILTRO, ANTES de bajar nada ----
+    #
+    # Bajar la descripcion cuesta una llamada HTTP por aviso y a veces la
+    # descarga del pliego entero. Un aviso que se cae solo con el titulo
+    # no merece ni eso. En modo sombra NO se recorta nada, que es la
+    # condicion para poder comparar el barrido contra uno normal y ver
+    # que el pre-filtro no se esta comiendo falsos negativos.
+    #
+    # El RECORTE de aqui no cuenta nada a proposito: esos avisos siguen
+    # apareciendo en el bucle (que recorre `candidatas` y no `objetivo`)
+    # y ahi es donde se apunta y se corta, una sola vez.
+    if not _prefiltro_en_sombra():
+        _antes_obj = len(objetivo)
+        objetivo = [o for o in objetivo if not _prefiltro_metadata(o)]
+        if len(objetivo) != _antes_obj:
+            _ahorrados = _antes_obj - len(objetivo)
+            _log(f"Pre-filtro: {_ahorrados} de {_antes_obj} avisos sin "
+                 f"descargar por metadata")
+
     # ---- Fase B ----
     avisar(f"📄 Buscando descripciones de {len(objetivo)} avisos...")
     descripciones = _bajar_descripciones(objetivo)
@@ -1038,6 +1305,37 @@ def escanear(chat_id: str, dias: int | None = None, progreso=None) -> dict:
     _excluido_por_etiqueta: dict[str, int] = {}
     for opp in candidatas:
         desc = descripciones.get(opp["noticeId"], "")
+
+        # --- Fase 23: pre-filtro barato, ANTES de todo lo demas ---
+        #
+        # Va primero porque es lo mas barato de todos: sin red, sin
+        # Gemini y sin ni siquiera pasar por `exclusion_ingesta`. Lo que
+        # corta aqui lo habria cortado `exclusion_ingesta` mas abajo (el
+        # pre-filtro es un subconjunto estricto, ver `_prefiltro_metadata`),
+        # asi que el resultado no cambia: lo unico que cambia es cuanto
+        # cuesta llegar a el.
+        #
+        # Se cuenta en el tramo `puntaje` por la MISMA razon que el
+        # pre-filtro de la Fase 21: es donde ya caian estos avisos, y
+        # abrir un tramo nuevo romperia la identidad
+        # `rechazos + puntuales == traidas`.
+        #
+        # En modo sombra NO se corta: se apunta y se sigue adelante, que
+        # es justo lo que hace falta para ver en produccion si algun dia
+        # se lleva por delante un aviso bueno.
+        motivo_pre, detalle_pre = prefiltro_barato(opp, desc)
+        if motivo_pre:
+            _apuntar_prefiltro(motivo_pre, _prefiltro_en_sombra())
+            if not _prefiltro_en_sombra():
+                sumar("puntaje")
+                _contar_descarte(
+                    [f"-100 veto: prefiltro: {motivo_pre}: {detalle_pre}"],
+                    opp.get("noticeId", ""), opp)
+                store.marcar(opp["noticeId"], opp.get("title", ""),
+                             viable=False, puntaje=0)
+                _log(f"   [prefiltro] {opp.get('noticeId', '')[:12]} "
+                     f"{motivo_pre}: {detalle_pre}")
+                continue
 
         # Fase 21: pre-filtro de INGESTA. Va ANTES de puntuar y, sobre
         # todo, ANTES de gastar una llamada a Gemini: un aviso reservado
@@ -1659,7 +1957,28 @@ def escanear(chat_id: str, dias: int | None = None, progreso=None) -> dict:
             except Exception as _e:             # pragma: no cover
                 _log(f"   [auditoria] no se pudo enviar ({_e})")
 
-    resumen["descarte_motivo"] = dict(DESCARTE_POR_MOTIVO)
+    # --- Fase 23: WHITELIST en la frontera de salida ---
+    # Es AQUI y no dentro de `_contar_descarte` a proposito: el contador
+    # interno tiene contrato propio desde la Fase 4 (tiene que seguir
+    # apuntando lo que le llegue, que es como se depura una lista), y lo
+    # que hay que proteger es lo que SALE. `resumen["descarte_motivo"]`
+    # es lo que leen el meta-analisis, la autocalibracion y la ficha, y
+    # ahi una clave inventada hace dano. Lo rechazado NO se pierde: se
+    # suma a `DESCARTE_MOTIVO_RECHAZADO` y se apunta al log, que es
+    # donde se mira cuando hay que anadir un motivo nuevo a la lista.
+    _dm_valido, _dm_rechazado = store.validar_descarte_motivo(
+        DESCARTE_POR_MOTIVO)
+    if _dm_rechazado:
+        for _k, _v in _dm_rechazado.items():
+            DESCARTE_MOTIVO_RECHAZADO[_k] = \
+                DESCARTE_MOTIVO_RECHAZADO.get(_k, 0) + _v
+        _log("[whitelist] motivos de descarte fuera de la lista permitida: "
+             + ", ".join(f"{k} x{v}" for k, v in sorted(_dm_rechazado.items()))
+             + " (ver store.MOTIVOS_DESCARTE_PERMITIDOS)")
+    resumen["descarte_motivo"] = _dm_valido
+    # El pre-filtro se vuelve a publicar aqui: la cuenta se lleno
+    # DENTRO del bucle y el resumen se armo antes de el.
+    resumen["prefiltro"] = resumen_prefiltro()
     # El embudo completo, en el orden en que se aplica. `puntuales` y
     # `analizadas` se meten aqui aunque tambien esten en el resumen: el
     # desglose tiene que poder leerse solo, sin cruzar dos diccionarios.

@@ -1813,7 +1813,7 @@ def _bloque_broker(a: dict) -> list[str]:
     es donde se lee: despues de saber si el aviso merece la pena y antes
     de mirar las cifras, que es el orden en que se decide.
 
-    TRES reglas de forma, y las tres importan:
+    CUATRO reglas de forma, y las cuatro importan:
 
     1. NO usa <pre>. El primer <pre> de la ficha es la tabla financiera
        y contra esa se miden las columnas (test_formato) y el orden de
@@ -1822,11 +1822,17 @@ def _bloque_broker(a: dict) -> list[str]:
        Fase 22 no trae `disqualifiers`, `warnings` ni
        `margen_neto_ajustado_pct`, y con los tres ausentes se devuelve
        []: la ficha sale byte a byte igual que antes. Esa es la
-       condicion para poder desplegar esto sin rehacer la suite.
+       condicion para poder desplegar esto sin rehacer la suite. La
+       marca de USAspending (Fase 23) es la unica razon nueva para
+       abrir el bloque, y solo se dispara con el dato presente y sin
+       IGCE publicado.
     3. El margen ajustado solo se muestra cuando la reserva le mueve al
        menos `TELEGRAM_MARGEN_AJUSTADO_MIN_PCT` puntos: un "con friccion
        8,4% (sin reserva 8,9%)" no es una decision, es ruido. El
        umbral es de config y en 0 muestra siempre.
+    4. La referencia de USAspending se ensena CON su nombre y diciendo
+       lo que no es. Es el numero que mas se confunde con el IGCE, y la
+       confusion no se arregla quitandolo sino etiquetandolo.
     """
     diag = a.get("diagnostico")
     d = diag if isinstance(diag, dict) else {}
@@ -1843,7 +1849,23 @@ def _bloque_broker(a: dict) -> list[str]:
     muestra_margen = (ajustado is not None and neto is not None
                       and abs(ajustado - neto) >= umbral_margen)
 
-    if not dq and not w and not muestra_margen:
+    # --- Fase 23: marcar la referencia de USAspending ---
+    # Cuando el aviso NO publica presupuesto, el unico numero de dinero
+    # que viaja en la ficha es la media de USAspending, y es justamente
+    # el que mas se confunde con el IGCE. Se ensena con su etiqueta, y
+    # solo cuando no hay IGCE publicado: si lo hay, la ficha ya dice
+    # "Presupuesto govt." con el dato del aviso y no hay nada que
+    # desambiguar.
+    usa = _a_num(a.get("usaspending_psc_median"))
+    igce = _a_num(a.get("estimated_igce"))
+    try:
+        marcar_usa = (bool(getattr(config, "TELEGRAM_MARCAR_USASPENDING",
+                                   True))
+                      and usa is not None and igce is None)
+    except Exception:                             # pragma: no cover
+        marcar_usa = False
+
+    if not dq and not w and not muestra_margen and not marcar_usa:
         return []
 
     L = ["<b>🧭 Broker</b>"]
@@ -1856,6 +1878,13 @@ def _bloque_broker(a: dict) -> list[str]:
         extra = f" · reserva {_usd(reserva)}" if reserva else ""
         L.append(f"Margen con fricción: <b>{ajustado:.1f}%</b> "
                  f"(sin reserva {neto:.1f}%){extra}")
+    if marcar_usa:
+        fuente = str(a.get("usaspending_psc_median_fuente") or "").strip()
+        L.append("<i>" + _esc(
+            f"Referencia USAspending {_usd(usa)}"
+            + (f" - {fuente}" if fuente else "")
+            + " - no es el IGCE ni el presupuesto de esta licitación"
+        ) + "</i>")
 
     conf = _a_num(d.get("confidence"))
     sweet = _a_num(d.get("sweet_spot"))

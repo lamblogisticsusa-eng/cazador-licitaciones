@@ -911,6 +911,97 @@ TELEGRAM_MARGEN_AJUSTADO_MIN_PCT = _float("TELEGRAM_MARGEN_AJUSTADO_MIN_PCT",
 MEMORIA_DESCARTES_ACTIVA = _bool("MEMORIA_DESCARTES_ACTIVA", True)
 MEMORIA_DESCARTES_DIAS = max(1, _int("MEMORIA_DESCARTES_DIAS", 30))
 
+
+# ==========================================================================
+#  FASE 23: pre-filtro barato, firma de cambios y joyas de intermediacion
+#
+#  Mismo criterio que en la Fase 22: un interruptor por interruptor, todos
+#  con defecto seguro. Apagado (False / 0) el comportamiento es
+#  EXACTAMENTE el de antes, que es la condicion para poder desplegar esto
+#  sin rehacer la suite.
+# ==========================================================================
+
+# --- Pre-filtro determinista ANTES del pliego pesado ----------------------
+#
+# Tres cortes que se resuelven con lo que ya esta en memoria, y en este
+# orden porque es el orden en que cuestan:
+#
+#   1) aviso ya vencido            gratis, ya se comprobaba en la API;
+#   2) exclusion de ingesta        gratis si es solo con el TITULO, y es
+#                                  donde de verdad se ahorran descargas;
+#   3) numero de CLIN fuera de rango  cuesta el texto que ya se tiene.
+#
+# El punto 2 se resuelve SOLO con el titulo a proposito.
+# `filters.exclusion_ingesta(opp, desc)` mira `desc` o
+# `description_original`, y ninguno de los dos esta garantizado de estar
+# en el texto que luego se descarga. Con el titulo, la capa que corre
+# aqui es un SUBCONJUNTO estricto de la que corre mas abajo dentro del
+# bucle: lo que se corta aqui se habria cortado igual mas tarde, asi que
+# el ahorro no se paga con falsos negativos. Esa es la garantia, y es por
+# construccion y no por fe.
+PREFILTRO_ACTIVO = _bool("PREFILTRO_ACTIVO", True)
+# Modo sombra: evalua, contabiliza y deja el detalle en
+# `resumen["prefiltro"]`, pero NO corta ni descuenta descargas. Es el
+# interruptor que sirve para medir en produccion, durante cuantos
+# barridos haga falta, si el pre-filtro se come algun aviso bueno antes
+# de darlo por bueno.
+PREFILTRO_SOMBRA = _bool("PREFILTRO_SOMBRA", False)
+PREFILTRO_VENCIDAS = _bool("PREFILTRO_VENCIDAS", True)
+PREFILTRO_SET_ASIDE = _bool("PREFILTRO_SET_ASIDE", True)
+PREFILTRO_SENAS_OBRA = _bool("PREFILTRO_SENAS_OBRA", True)
+# Rango de CLIN admitido. Los dos en 0 = APAGADO: "0 CLIN encontrados"
+# es a veces un PDF ilegible y no un pliego con cero lineas, y un umbral
+# inventado aqui se comeria avisos buenos sin que nadie lo pidiera.
+PREFILTRO_CLINS_MIN = max(0, _int("PREFILTRO_CLINS_MIN", 0))
+PREFILTRO_CLINS_MAX = max(0, _int("PREFILTRO_CLINS_MAX", 0))
+
+# --- Joya: re-solicitud o extension corta de cierre -----------------------
+# La senal que mas se parece a "el gobierno reabrio esto porque nadie
+# oferto": el pliego sigue vivo, el producto no cambio y la competencia ya
+# fallo una vez. Se bonifica en `sweet_spot` (eje propio de 0 a 100) y NO
+# en `score`, por la misma razon que el resto de las senales de la Fase
+# 22: `score` esta fijado por la suite en valores concretos.
+# SWEET_SPOT_RE_SOLICITUD = 0 lo apaga del todo.
+SWEET_SPOT_RE_SOLICITUD = _int("SWEET_SPOT_RE_SOLICITUD", 10)
+# Formulas, nunca palabras sueltas: "extended warranty" no es una
+# extension de cierre, y "deadline extended to 12 Jan" si lo es.
+SWEET_SPOT_RE_SOLICITUD_SENALES: tuple = _lista(
+    "SWEET_SPOT_RE_SOLICITUD_SENALES",
+    ("re-solicitation", "resolicitation", "re solicitation",
+     "re-solicit", "extension of time", "time extension",
+     "extended closing", "extended the closing", "closing date extended",
+     "extended deadline", "deadline extended", "extended the deadline",
+     "revised closing date", "revised deadline", "solicitation extended",
+     "solicitation is extended", "response deadline extended"))
+
+# --- Friccion que seguia faltando en el margen ajustado -------------------
+# FOB Destination con carga pesada o voluminosa: el Destination cuesta un
+# porcentaje, pero mover 400 kg o una paleta de 2 m3 no cuesta lo mismo
+# que mover cajas de repuestos. Enmienda tardia: una modificacion con el
+# cierre a la vista obliga a rehacer la cotizacion con muy poco margen de
+# maniobra. Los dos entran en la RESERVA (`margen_neto_ajustado_pct`); a
+# `ganancia_neta_usd` y `margen_neto_porcentaje` no se les toca, que es
+# contra ellos cierran hard_reject, prioridad y el diamante.
+FRICCION_FOB_CARGA_PESADA_PCT = _float("FRICCION_FOB_CARGA_PESADA_PCT", 0.5)
+FRICCION_CARGA_SENALES: tuple = _lista(
+    "FRICCION_CARGA_SENALES",
+    ("hazardous", "hazmat", "oversized", "overweight", "over size",
+     "over weight", "bulky", "palletized", "less than truckload",
+     "truckload", "flatbed", "crane required", "heavy lift",
+     "dimensional weight", "exceeds 150 lb", "in excess of 150 pounds",
+     "weight exceeds", "single item over", "requires ltl", "lumbers",
+     "precast", "modular building"))
+FRICCION_ENMIENDA_TARDIA_DIAS = _int("FRICCION_ENMIENDA_TARDIA_DIAS", 7)
+FRICCION_ENMIENDA_TARDIA_PCT = _float("FRICCION_ENMIENDA_TARDIA_PCT", 0.5)
+
+# --- Referencia historica marcada en la ficha -----------------------------
+# Cuando el aviso no publica presupuesto, el UNICO numero de dinero que
+# viaja en la ficha es la media de USAspending, que es justamente el que
+# mas se confunde con el IGCE. Se ensena con su etiqueta en el bloque del
+# broker para que nadie lea una referencia de 36 meses como el presupuesto
+# de la licitacion.
+TELEGRAM_MARCAR_USASPENDING = _bool("TELEGRAM_MARCAR_USASPENDING", True)
+
 # Base de la API publica. Se puede apuntar a otro espejo sin tocar codigo,
 # y es lo que usan los tests para no salir de la maquina.
 USASPENDING_URL = os.getenv("USASPENDING_URL", "https://api.usaspending.gov")
